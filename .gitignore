@@ -1,0 +1,15 @@
+# 构建产物：由 node build.js 从 src/ 生成，不入库（保证 diff 只反映源码改动）
+/index.html
+
+# 运行时数据：学生信息、备份、AI Key、访问码 —— 绝不入库
+/data/
+
+# 大体积第三方/基准目录（655MB）
+/tools/omr-bench/
+
+# 依赖与系统文件
+node_modules/
+.DS_Store
+
+# 本地草稿
+/drafts/

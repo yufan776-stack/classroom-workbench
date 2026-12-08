@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light">
+<meta name="theme-color" content="#f4f4f2">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="班级工作台">
+<title>班级工作台 · 教室里的班主任助手</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="app" id="app">
+  <aside class="side">
+    <div class="brand">
+      <div class="brand-logo" style="color:#fff" id="brandLogo"></div>
+      <div>
+        <div class="brand-name">班级工作台</div>
+        <div class="brand-sub">Classroom Workbench</div>
+      </div>
+    </div>
+    <div class="search" id="sideSearchBox">
+      <input id="sideSearch" placeholder="搜索学生姓名 / 学号" autocomplete="off">
+    </div>
+    <nav class="nav" id="nav"></nav>
+    <div class="side-tip">
+      <b>教室就在屏幕上</b>
+      点名、考勤、点评、作业、排座都在同一个教室里完成。
+    </div>
+    <div class="side-foot">
+      <div class="me" id="me"></div>
+      <div class="sign" id="syncSign">本地数据 · 不上传云端</div>
+    </div>
+  </aside>
+
+  <main class="main" id="main"></main>
+  <aside class="rail" id="rail"></aside>
+</div>
+
+<nav class="mtabs" id="mtabs" aria-label="主导航"></nav>
+
+<div id="modalRoot"></div>
+<div id="toast"></div>
+
+<script src="qrcode.js"></script>
+<script src="card.js"></script>
+<script src="app.js"></script>
+<script>
+/* 只在 HTTPS 或 localhost 注册 Service Worker；局域网 HTTP 和 file:// 自动跳过。 */
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+  window.addEventListener('load', function () {
+    navigator.serviceWorker.register('sw.js').catch(function () { });
+  });
+}
+</script>
+</body>
+</html>
