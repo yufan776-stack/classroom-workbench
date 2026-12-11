@@ -68,7 +68,7 @@
 3. `node build.js`，确认输出「已生成 index.html」。
 4. 验证：
    - 手动：用 Chrome 打开 `index.html` 点相关页面。
-   - 自动：先 `chrome --remote-debugging-port=9222 file:///Users/zhangyuwan/classroom-workbench/index.html`，再跑 `node tools/flow-check.js`（数据断言）或 `node tools/ui-check.js`（截图 + JS 异常）。同步相关跑 `node tools/sync-check.js`；AI 代理跑 `node tools/ai-check.js`（本地 mock，不花钱）。
+   - 自动：先 `chrome --remote-debugging-port=9222 file://<项目目录>/index.html`，再跑 `node tools/flow-check.js`（数据断言）或 `node tools/ui-check.js`（截图 + JS 异常）。同步相关跑 `node tools/sync-check.js`；AI 代理跑 `node tools/ai-check.js`（本地 mock，不花钱）。
 5. 发版：`CHANGELOG.md` 加新版本；`README.md`、「关于」面板里的版本号（app.js ~2898）一并更新。
 
 ## 约定

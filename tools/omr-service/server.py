@@ -29,7 +29,12 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageStat
+
+try:  # PDF 拆页是可选的：没装也不影响图片识别
+    import pypdfium2 as pdfium
+except ImportError:
+    pdfium = None
 
 try:
     import cv2
@@ -48,8 +53,12 @@ def imread_unicode(path, flags):
     except Exception:
         return cv2.imread(str(path), flags)
 
-SERVICE_VERSION = "0.2.0"
+SERVICE_VERSION = "0.3.0"
 MAX_BODY = 10 * 1024 * 1024
+MAX_PDF_BODY = 80 * 1024 * 1024
+PDF_MAX_PAGES = 150
+PDF_RENDER_DPI = 220
+PDF_MAX_EDGE = 2400
 MARKER_ORDER = ["topLeftMarker", "topRightMarker", "bottomRightMarker", "bottomLeftMarker"]
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -104,6 +113,64 @@ def normalize_image(raw: bytes, dst: Path) -> None:
     if scale < 1:
         im = im.resize((round(w * scale), round(h * scale)), Image.LANCZOS)
     im.save(dst, "JPEG", quality=92)
+
+
+def decode_pdf(value: str) -> bytes:
+    s = (value or "").strip()
+    if s.startswith("data:"):
+        s = s.split(",", 1)[-1]
+    return base64.b64decode(s, validate=True)
+
+
+def is_blank_page(im: Image.Image) -> bool:
+    """空白页：接近纯色（手机扫描 PDF 常有整页空白/灰色底）。"""
+    stat = ImageStat.Stat(im.convert("L"))
+    mean = stat.mean[0] if stat.mean else 0
+    std = stat.stddev[0] if stat.stddev else 0
+    return mean > 200 and std < 8
+
+
+def split_pdf(raw: bytes) -> dict:
+    """把整班 PDF 拆成逐页 JPEG：每页一题卡，跳过空白页，限制页数和体积。"""
+    if pdfium is None:
+        raise RuntimeError("pdf_unsupported")
+    try:
+        doc = pdfium.PdfDocument(raw)
+    except Exception:
+        raise ValueError("PDF 打不开，请确认文件没有加密或损坏")
+    try:
+        count = len(doc)
+        if count <= 0:
+            raise ValueError("PDF 里没有页面")
+        if count > PDF_MAX_PAGES:
+            raise ValueError(f"PDF 有 {count} 页，超过 {PDF_MAX_PAGES} 页上限，请分批上传")
+        scale = PDF_RENDER_DPI / 72.0
+        pages = []
+        skipped = []
+        for idx in range(count):
+            page = doc[idx]
+            bitmap = page.render(scale=scale)
+            im = bitmap.to_pil().convert("RGB")  # convert 会复制，随后可以安全关闭 bitmap
+            bitmap.close()
+            page.close()
+            w, h = im.size
+            shrink = PDF_MAX_EDGE / max(w, h)
+            if shrink < 1:
+                im = im.resize((max(1, round(w * shrink)), max(1, round(h * shrink))), Image.LANCZOS)
+            if is_blank_page(im):
+                skipped.append({"page": idx + 1, "reason": "blank"})
+                continue
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=88)
+            pages.append({
+                "page": idx + 1,
+                "image": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii"),
+                "width": im.width,
+                "height": im.height,
+            })
+        return {"ok": True, "pages": pages, "skipped": skipped}
+    finally:
+        doc.close()
 
 
 def prepare_omr_template(template: dict, page: int) -> dict:
@@ -420,17 +487,25 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {"ok": False, "error": "not_found"})
 
     def do_POST(self):
-        if self.path.split("?")[0] != "/v1/read":
+        path = self.path.split("?")[0]
+        if path not in ("/v1/read", "/v1/pdf"):
             self._json(404, {"ok": False, "error": "not_found"})
             return
         rid = "r-" + uuid.uuid4().hex[:12]
         try:
             length = int(self.headers.get("Content-Length") or 0)
-            if length <= 0 or length > MAX_BODY:
-                self._json(413, {"ok": False, "requestId": rid, "error": "image_too_large",
-                                 "message": "请求为空或超过 10MB"})
+            limit = MAX_PDF_BODY if path == "/v1/pdf" else MAX_BODY
+            if length <= 0 or length > limit:
+                self._json(413, {"ok": False, "requestId": rid, "error": "request_too_large",
+                                 "message": f"请求为空或超过 {limit // (1024 * 1024)}MB"})
                 return
             body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if path == "/v1/pdf":
+                result = split_pdf(decode_pdf(body.get("pdf", "")))
+                result["requestId"] = rid
+                result["serviceVersion"] = SERVICE_VERSION
+                self._json(200, result)
+                return
             raw = decode_image(body.get("image", ""))
             page = int(body.get("page") or 1)
             template_override = body.get("template")
@@ -440,6 +515,13 @@ class Handler(BaseHTTPRequestHandler):
         except binascii.Error:
             self._json(400, {"ok": False, "requestId": rid, "error": "bad_request",
                              "message": "图片 base64 解码失败"})
+        except RuntimeError as e:
+            if str(e) == "pdf_unsupported":
+                self._json(501, {"ok": False, "requestId": rid, "error": "pdf_unsupported",
+                                 "message": "OMR 环境缺少 PDF 解析组件，请运行：uv pip install pypdfium2"})
+            else:
+                self._json(500, {"ok": False, "requestId": rid, "error": "engine_error",
+                                 "message": str(e)[:400]})
         except ValueError as e:
             self._json(400, {"ok": False, "requestId": rid, "error": "bad_request",
                              "message": str(e)[:300]})

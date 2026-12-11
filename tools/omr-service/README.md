@@ -7,6 +7,25 @@
 - Python 3.11+（用 OMRChecker 的虚拟环境）
 - OMRChecker：`tools/omr-bench/vendor/OMRChecker`
 - Pillow、OpenCV（OMRChecker 环境里已有）
+- pypdfium2（整班 PDF 拆页用，可选）：
+
+  ```bash
+  uv pip install --python tools/omr-bench/vendor/OMRChecker/.venv/bin/python pypdfium2
+  ```
+
+  Windows：
+
+  ```bat
+  uv pip install --python tools\omr-bench\vendor\OMRChecker\.venv\Scripts\python.exe pypdfium2
+  ```
+
+  PyPI 下载慢时加国内镜像：
+
+  ```bash
+  uv pip install --index-url https://pypi.tuna.tsinghua.edu.cn/simple --python <上面的 python 路径> pypdfium2
+  ```
+
+  没装也能识别图片，只是「整班 PDF」上传会提示缺少组件。
 
 ## 启动
 
@@ -40,6 +59,16 @@ Windows：
 ## 接口
 
 - `GET /v1/health`
+- `POST /v1/pdf` —— 整班 PDF 拆页，不做识别：
+
+  ```json
+  { "pdf": "data:application/pdf;base64,..." }
+  ```
+
+  返回 `{"ok":true,"pages":[{"page":1,"image":"data:image/jpeg;base64,...","width":1819,"height":2574}],"skipped":[{"page":2,"reason":"blank"}]}`。
+  按 220dpi 渲染、最长边 2400px、空白页跳过；单文件最多 150 页、80MB。
+  没装 pypdfium2 时返回 `501 pdf_unsupported`。
+
 - `POST /v1/read`
 
 请求：

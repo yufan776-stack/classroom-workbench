@@ -9,7 +9,11 @@
 
 # 依赖与系统文件
 node_modules/
+__pycache__/
+*.pyc
 .DS_Store
+*.pptx
+.~*
 
 # 本地草稿
 /drafts/

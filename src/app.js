@@ -116,7 +116,9 @@ const REASONS = [
 ];
 function allReasons() {
   const custom = S && S.settings && Array.isArray(S.settings.customReasons) ? S.settings.customReasons : [];
-  return REASONS.concat(custom);
+  const hidden = new Set(S && S.settings && Array.isArray(S.settings.hiddenReasons) ? S.settings.hiddenReasons : []);
+  const customNames = new Set(custom.map((x) => x.t));
+  return REASONS.filter((x) => !hidden.has(x.t) && !customNames.has(x.t)).concat(custom);
 }
 /* 班级公示栏（黑板）的四个栏目 */
 const BOARD_CATS = [
@@ -297,12 +299,14 @@ function defaultSettings() {
   const schedule = defaultSchedule();
   return {
     className: '初二（3）班', school: '星海实验中学',
-    rows: 6, pairs: 4, termStart: '2026-08-31',
+    rows: 6, pairs: 4, groupCols: 2, rowCols: 0, termStart: '2026-08-31',
     teacherName: '李老师', teacherGender: 'F', subject: '物理',
     schedule,
     courses: schedule.map((x) => x.name),   // 兼容旧版数据与备份
     timetable: defaultTimetable(),           // 周课程表：我的 / 班级
     customReasons: [],                      // 老师自己添加的点评理由
+    hiddenReasons: [],                      // 老师删掉的内置默认理由
+    keyTemplates: [],                       // 老师保存的答题卡结构模板
     examName: '期中考试', examDate: '2026-11-18'
   };
 }
@@ -359,9 +363,10 @@ function demoState() {
     if (i % 5 === 0) { S0.points.push({ id: uid('p'), sid: st.id, delta: 1, reason: '作业优秀', date: dstr() }); }
     if (i % 11 === 0) { S0.points.push({ id: uid('p'), sid: st.id, delta: -1, reason: '作业未交', date: dstr() }); }
   });
+  const demoCols = seatGridSpec(S0.settings).cols;
   students.forEach((st, i) => {
-    const rr = Math.floor(i / (S0.settings.pairs * 2));
-    const cc = i % (S0.settings.pairs * 2);
+    const rr = Math.floor(i / demoCols);
+    const cc = i % demoCols;
     S0.seats[rr + '-' + cc] = st.id;
   });
   const t = dstr();
@@ -433,8 +438,13 @@ try {
 const SYNC = { on: false, status: '', rev: 0, pushing: false, dirty: false, es: null, poll: null, skipRev: 0, pending: null, starting: false, seeded: false };
 // 离线修改标记：手机在没连上电脑时改的数据，重连后要先合并再推送，不能被服务器整份覆盖
 const DIRTY_KEY = 'banji-workbench-dirty';
+const REV_KEY = 'banji-workbench-rev';
 let localDirty = false;
-try { localDirty = localStorage.getItem(DIRTY_KEY) === '1'; } catch (e) { }
+try {
+  localDirty = localStorage.getItem(DIRTY_KEY) === '1';
+  const savedRev = Number(localStorage.getItem(REV_KEY)) || 0;
+  if (savedRev > 0) SYNC.rev = savedRev;
+} catch (e) { }
 function markDirty() {
   if (RO || !/^https?:$/.test(location.protocol)) return;
   localDirty = true;
@@ -462,7 +472,10 @@ function save(now) {
 function cacheLocal() {
   // 把服务器/合并后的状态写回本机，断网重开时用的就是最新数据（不标记待同步）
   if (!S) return;
-  try { localStorage.setItem(LS_KEY, JSON.stringify(S)); } catch (e) { }
+  try {
+    localStorage.setItem(LS_KEY, JSON.stringify(S));
+    if (SYNC.rev > 0) localStorage.setItem(REV_KEY, String(SYNC.rev));
+  } catch (e) { }
 }
 function apiURL(p) {
   if (!syncKey) return p;
@@ -520,11 +533,20 @@ function openKeyModal() {
     <div class="modal-foot"><button class="btn btn-light" data-close>取消</button><button class="btn btn-dark" data-act="sync-key">连接</button></div>`);
   setTimeout(() => { const el = $('#syncKeyInput'); if (el) { el.value = syncKey || ''; el.focus(); } }, 60);
 }
+function isStaticHost() {
+  const h = String(location.hostname || '').toLowerCase();
+  return h.endsWith('.github.io') || h.endsWith('.pages.dev') || h.endsWith('.vercel.app') || h.endsWith('.netlify.app');
+}
 async function syncInit() {
-  if (!/^https?:$/.test(location.protocol) || SYNC.starting) return;
+  if (!/^https?:$/.test(location.protocol) || isStaticHost() || SYNC.staticOnly || SYNC.starting) {
+    if (isStaticHost()) setSyncStatus('local');
+    return;
+  }
   SYNC.starting = true;
   try {
-    const r = await fetch(apiURL('api/state'), { cache: 'no-store' });
+    const canDelta = !hasLocalChanges() && S && Array.isArray(S.students) && S.students.length > 0 && SYNC.rev > 0;
+    const statePath = canDelta ? ('api/state?sinceRev=' + encodeURIComponent(SYNC.rev)) : 'api/state';
+    const r = await fetch(apiURL(statePath), { cache: 'no-store' });
     if (r.status === 401) { setSyncStatus('locked'); openKeyModal(); return; }
     if (!r.ok) {
       const err = new Error(r.status === 404 ? 'not-sync-server' : 'sync-unavailable');
@@ -535,8 +557,12 @@ async function syncInit() {
     const was = SYNC.on;
     const hadLocal = hasLocalChanges() && S && Array.isArray(S.students);
     SYNC.on = true;
-    SYNC.rev = Number(d.rev) || 0;
-    if (d.state && Array.isArray(d.state.students)) {
+    SYNC.rev = Number(d.rev) || SYNC.rev || 0;
+    if (d.unchanged && canDelta) {
+      SYNC.seeded = true;
+      try { if (SYNC.rev > 0) localStorage.setItem(REV_KEY, String(SYNC.rev)); } catch (e) { }
+      tryOpenPendingScan();
+    } else if (d.state && Array.isArray(d.state.students)) {
       SYNC.seeded = true;
       // 手机离线时改过数据：先和服务器合并，再把合并结果推回去
       S = migrate(hadLocal ? mergeStates(S, d.state) : d.state);
@@ -553,7 +579,7 @@ async function syncInit() {
     if (!was) toast(hadLocal ? '已连上电脑，正在合并离线修改' : '已连接教室数据 · 实时同步');
   } catch (e) {
     SYNC.on = false;
-    if (e && e.message === 'not-sync-server') setSyncStatus('local');
+    if (e && e.message === 'not-sync-server') { SYNC.staticOnly = true; setSyncStatus('local'); }
     else setSyncStatus(navigator.onLine === false ? 'offline' : 'off');
   } finally {
     SYNC.starting = false;
@@ -660,13 +686,17 @@ function mergeStates(local, remote) {
   Object.keys(local.attendance || {}).forEach((d) => {
     out.attendance[d] = Object.assign({}, out.attendance[d] || {}, local.attendance[d] || {});
   });
-  // 常用理由按文字去重
+  // 常用理由按文字去重，并保留已删减的默认理由
   const reasons = [];
   const seen = new Set();
   [].concat(remote.settings && remote.settings.customReasons || [], local.settings && local.settings.customReasons || []).forEach((r) => {
     if (r && r.t && !seen.has(r.t)) { seen.add(r.t); reasons.push(r); }
   });
-  if (out.settings) out.settings.customReasons = reasons.slice(0, 12);
+  const hiddenSet = new Set([].concat(remote.settings && remote.settings.hiddenReasons || [], local.settings && local.settings.hiddenReasons || []).filter((t) => t && !seen.has(t)));
+  if (out.settings) {
+    out.settings.customReasons = reasons.slice(0, 20);
+    out.settings.hiddenReasons = Array.from(hiddenSet).slice(0, 30);
+  }
   // 学生：资料按 updatedAt 取较新的一份，再补上本地独有的
   const localStudents = new Map();
   (local.students || []).forEach((s) => { if (s && s.id) localStudents.set(s.id, s); });
@@ -780,11 +810,12 @@ function onRemote(d) {
 }
 async function syncCatchUp() {
   try {
-    const r = await fetch(apiURL('api/state'), { cache: 'no-store' });
+    const q = SYNC.rev > 0 ? ('api/state?sinceRev=' + encodeURIComponent(SYNC.rev)) : 'api/state';
+    const r = await fetch(apiURL(q), { cache: 'no-store' });
     if (r.status === 401) { setSyncStatus('locked'); return; }
     if (!r.ok) { setSyncStatus(navigator.onLine === false ? 'offline' : 'off'); return; }
     const d = await r.json();
-    if (d.rev > SYNC.rev) onRemote(d);
+    if (!d.unchanged && d.rev > SYNC.rev) onRemote(d);
   } catch (e) {
     setSyncStatus(navigator.onLine === false ? 'offline' : 'off');
   }
@@ -798,7 +829,7 @@ function connectEvents() {
   es.addEventListener('hello', (ev) => {
     try { const h = JSON.parse(ev.data); if ((h.rev || 0) > SYNC.rev) syncCatchUp(); } catch (e) { }
   });
-  es.onopen = () => { setSyncStatus('on'); syncCatchUp(); };
+  es.onopen = () => { setSyncStatus('on'); };
   es.onerror = () => setSyncStatus('off');
 }
 function startPolling() {
@@ -913,10 +944,19 @@ function migrate(s) {
   s.settings.schedule = normalizeSchedule(Array.isArray(raw.schedule) ? raw.schedule : null, raw.courses);
   s.settings.courses = s.settings.schedule.map((x) => x.name).filter(Boolean);
   s.settings.timetable = normalizeTimetable(raw.timetable, raw.schedule);
+  s.settings.rows = clamp(+raw.rows || 6, 1, 12);
+  s.settings.pairs = clamp(+raw.pairs || 4, 1, 10);
+  s.settings.groupCols = clamp(+raw.groupCols || 2, 1, 6);
+  const rawRowCols = Math.floor(+raw.rowCols || 0);
+  s.settings.rowCols = rawRowCols > 0 ? clamp(rawRowCols, 1, Math.min(20, s.settings.pairs * s.settings.groupCols)) : 0;
   s.settings.customReasons = (Array.isArray(raw.customReasons) ? raw.customReasons : [])
     .map((x) => ({ t: String((x && x.t) || '').trim().slice(0, 12), d: clamp(roundHalf(+(x && x.d) || 0), -99, 99) }))
     .filter((x) => x.t && x.d)
-    .slice(0, 12);
+    .slice(0, 20);
+  s.settings.hiddenReasons = (Array.isArray(raw.hiddenReasons) ? raw.hiddenReasons : [])
+    .map((x) => String(x || '').trim().slice(0, 12))
+    .filter(Boolean)
+    .slice(0, 30);
   ['students', 'points', 'notes', 'todos', 'picks', 'homeworks'].forEach((k) => { if (!Array.isArray(s[k])) s[k] = []; });
   // 积分记录补齐 id（删除、同步合并都需要），再过滤掉已删除的墓碑记录
   s.points = s.points.map((p) => {
@@ -1048,11 +1088,17 @@ function migrate(s) {
    ========================================================= */
 const UI = {
   page: 'class', search: '', petFilter: 'all',
-  // 手机快评页：搜索词、小组筛选、当前选中的理由、上一笔可撤销的记录
-  q: '', qGroup: 'all', qPreset: null, lastPoint: null, pinchEndAt: 0,
+  // 手机快评页：搜索词、小组筛选、当前选中的理由、是否处于理由删减态、上一笔可撤销的记录
+  q: '', qGroup: 'all', qPreset: null, qEditReasons: false, lastPoint: null, pinchEndAt: 0,
   // 作业登记：当前选中的作业；成长记录：当前类型和日期
   hwCurrent: null, noteKind: 'praise', noteDate: '',
   examId: null, examPaste: '', examFilter: 'all',
+  // 学情分析：排序依据（rate = 失分率 / no = 题号）、当前展开的题号
+  analysisSort: 'rate', analysisOpen: null,
+  // 错题重考：模式（class 全班高频错题 / student 一人一卷）、出题方式、题量倍数、补充要求、已选题号、已选学生、AI 变式卷状态
+  retestMode: 'class', retestStrategy: 'data', retestCountMul: 1, retestNote: '',
+  retestExamId: null, retestNos: null, retestSids: null, retestSearch: '',
+  retestAiText: '', retestAiRunning: false, retestAiError: '',
   // AI 批改：复制提示词 / API 直连
   aiExamId: '', aiSid: '', aiReply: '', aiParsed: null, aiError: '', aiBack: 'exams',
   aiMode: 'api', aiImages: [], aiRunning: false,
@@ -1060,6 +1106,8 @@ const UI = {
   // 答题卡扫描阅卷
   scanExamId: '', scanImages: [], scanResults: [], scanRetake: [], scanRunning: false,
   scanError: '', scanProgress: '', scanStatus: null, scanSubjective: {},
+  // 整班 PDF 自动阅卷
+  scanAuto: true, scanAutoAI: true, scanPdfBusy: false, scanPdfInfo: '',
   // 加分明细：当前筛选、确认删除的记录、最近一次删除（用于撤销）
   plogFilter: 'all', plogConfirm: null, deletedPoint: null,
   // 课程表：我的 / 班级、手机选中的星期、周次偏移、手机日 / 周视图
@@ -1177,7 +1225,10 @@ function quickFiltered() {
   });
 }
 function currentPreset() {
-  if (!UI.qPreset) UI.qPreset = { t: '积极发言', d: 1 };
+  if (!UI.qPreset) {
+    const first = allReasons()[0];
+    UI.qPreset = first ? { t: first.t, d: +first.d } : { t: '课堂表现', d: 1 };
+  }
   return UI.qPreset;
 }
 function timeOf(ts) {
@@ -1318,29 +1369,41 @@ function deleteGrowthNote(id, sid) {
 /* =========================================================
    布局 / 角色
    ========================================================= */
+function seatGridSpec(st = S && S.settings) {
+  const rows = clamp(+((st && st.rows) || 6), 1, 12);
+  const pairs = clamp(+((st && st.pairs) || 4), 1, 10);
+  const groupCols = clamp(+((st && st.groupCols) || 2), 1, 6);
+  const maxCols = pairs * groupCols;
+  const rawRowCols = Math.floor(+((st && st.rowCols) || 0));
+  const cols = rawRowCols > 0 ? clamp(rawRowCols, 1, Math.min(20, maxCols)) : maxCols;
+  return { rows, pairs, groupCols, cols };
+}
 function layout() {
-  const rows = clamp(+S.settings.rows || 6, 3, 10);
-  const pairs = clamp(+S.settings.pairs || 4, 2, 7);
-  const L = { rows, pairs, DW: 92, DD: 44, PAIR: 184, AISLE: 58, SIDE: 96, FRONT: 214, PLAT: 92, ROW: 112, BACK: 96, WT: 16 };
+  const spec = seatGridSpec(S && S.settings);
+  const { rows, pairs, groupCols, cols } = spec;
+  const L = {
+    rows, pairs, groupCols, cols,
+    DW: 92, DD: 44, AISLE: 58, SIDE: 96, FRONT: 214, PLAT: 92, ROW: 112, BACK: 96, WT: 16
+  };
+  L.GROUP_W = groupCols * L.DW;
+  L.PAIR = L.GROUP_W;
   L.tv = isTeacherView();
-  L.gridW = pairs * L.PAIR + (pairs - 1) * L.AISLE;
-  L.W = L.gridW + L.SIDE * 2 + L.WT * 2;
-  L.gx0 = L.WT + L.SIDE;
+  L.gridW = pairs * L.GROUP_W + Math.max(0, pairs - 1) * L.AISLE;
+  L.W = Math.max(980, L.gridW + L.SIDE * 2 + L.WT * 2);
+  L.gx0 = (L.W - L.gridW) / 2;
+  const minFloorH = L.FRONT + 480 + L.BACK + L.WT;
   if (L.tv) {
     // 老师视角：讲台在下方，学生面朝老师；第一排贴着讲台上方
     L.row0 = L.FRONT + 24;
-    L.podiumY = L.row0 + rows * L.ROW + 24;
+    L.podiumY = Math.max(L.row0 + rows * L.ROW + 24, L.FRONT + 468);
     L.H = L.podiumY + L.PLAT + L.BACK + L.WT;
   } else {
     L.row0 = L.FRONT + L.PLAT + 36;
-    L.H = L.row0 + rows * L.ROW + L.BACK + L.WT;
+    L.H = Math.max(minFloorH, L.row0 + rows * L.ROW + L.BACK + L.WT);
   }
-  const cols = pairs * 2;
+  const baseSeatX = (c) => L.gx0 + Math.floor(c / L.groupCols) * (L.GROUP_W + L.AISLE) + (c % L.groupCols) * L.DW;
   // 老师视角是从教室前方回看，左右也要镜像：c=0 在老师眼里是最右边
-  L.seatX = (c) => {
-    const cc = L.tv ? cols - 1 - c : c;
-    return L.gx0 + Math.floor(cc / 2) * (L.PAIR + L.AISLE) + (cc % 2) * L.DW;
-  };
+  L.seatX = (c) => L.tv ? L.W - L.DW - baseSeatX(c) : baseSeatX(c);
   // 老师视角把排数倒过来：第 0 排（第一排）离讲台最近，画在下方
   L.seatY = (r) => L.tv ? L.row0 + (rows - 1 - r) * L.ROW : L.row0 + r * L.ROW;
   L.headX = (c) => L.seatX(c) + L.DW / 2;
@@ -2167,24 +2230,13 @@ function chair(cx, cy, empty) {
     `<rect x="${cx + 22}" y="${cy + 11}" width="4" height="22" rx="2" fill="#323232"/>`;
 }
 function viewOf(st, key) {
-  const a = attOf(st.id);
   let cls = [], chip = null, badge = null;
-  if (a === 'leave') { cls.push('ghost'); chip = { t: '请假', tone: 'amber' }; }
-  else if (a === 'absent') { cls.push('ghost'); chip = { t: '缺勤', tone: 'red' }; }
-  else if (a === 'late') chip = { t: '迟到', tone: 'blue' };
   if (Cls.hand === st.id) cls.push('hand');
   if (hash(st.id + dstr()) % 29 === 0) cls.push('sleep');
   if (Cls.mode === 'seat' && Cls.sel === key) cls.push('picked');
   if (Cls.mode === 'points') {
     const p = pointsOf(st.id);
     badge = { t: fmtPts(p), tone: p >= 0 ? 'green' : 'red' };
-  } else if (Cls.mode === 'homework') {
-    const hw = currentHomework();
-    if (hw) {
-      const rec = hwRecOf(hw, st.id);
-      const def = rec ? hwStateDef(rec.st) : null;
-      badge = def ? { t: def.label, tone: def.tone } : { t: '未登记', tone: 'gray' };
-    }
   }
   return { cls: cls.join(' '), chip, badge };
 }
@@ -2227,7 +2279,7 @@ function sceneSVG() {
   let s = `<svg class="${cls}" viewBox="0 0 ${L.W} ${L.H}" width="${L.W}" height="${L.H}" xmlns="http://www.w3.org/2000/svg">` + defs() + room(L) + frontWall(L);
   if (!L.tv) s += podiumBase(L) + podiumTeacher(L) + podiumFront(L);
   for (let r = 0; r < L.rows; r++) {
-    for (let c = 0; c < L.pairs * 2; c++) s += seatSVG(L, r + '-' + c, r, c);
+    for (let c = 0; c < L.cols; c++) s += seatSVG(L, r + '-' + c, r, c);
   }
   if (L.tv) s += tvPodium(L);
   s += `<text class="wm" x="${L.W - 18}" y="${L.H - 14}" text-anchor="end">班级工作台 · 数据保存在本机</text>`;
@@ -2280,7 +2332,8 @@ function renderClass() {
   bindStage();
 }
 function dock() {
-  const modes = [['daily', '日常'], ['attendance', '考勤'], ['points', '点评'], ['homework', '作业'], ['seat', '排座'], ['pets', '宠物']];
+  if (Cls.mode === 'attendance' || Cls.mode === 'homework') Cls.mode = 'daily';
+  const modes = [['daily', '日常'], ['points', '点评'], ['seat', '排座'], ['pets', '宠物']];
   return `<div class="seg">` + modes.map(([id, label]) => `<button class="${Cls.mode === id ? 'on' : ''}" data-act="mode" data-mode="${id}">${label}</button>`).join('') + `</div>`;
 }
 function petsPage() {
@@ -2346,36 +2399,13 @@ function petCard(st, i) {
   </div>`;
 }
 function subbar() {
-  const att = attToday();
-  const leave = Object.values(att).filter((x) => x === 'leave').length;
-  const absent = Object.values(att).filter((x) => x === 'absent').length;
-  const late = Object.values(att).filter((x) => x === 'late').length;
-  if (Cls.mode === 'attendance') {
-    return `<div class="subbar"><span class="legend"><span><i style="background:var(--green)"></i>出勤</span><span><i style="background:var(--amber)"></i>请假 ${leave}</span><span><i style="background:var(--red)"></i>缺勤 ${absent}</span><span><i style="background:var(--blue)"></i>迟到 ${late}</span></span>${RO ? '<span class="legend">投屏只读 · 考勤在办公电脑上点</span>' : `<button class="btn btn-light btn-sm" data-act="att-all">全部出勤</button><button class="btn btn-light btn-sm" data-act="att-export">导出考勤</button>`}</div>`;
-  }
   if (Cls.mode === 'points') {
     return `<div class="subbar"><button class="btn btn-light btn-sm" data-act="points-board">积分榜</button><button class="btn btn-light btn-sm" data-act="group-board">${I.trophy}小组周榜</button>${RO ? '<span class="legend">投屏只读 · 点评在办公电脑上点</span>' : '<button class="btn btn-dark btn-sm" data-act="points-class">全班 +1</button>'}</div>`;
-  }
-  if (Cls.mode === 'homework') {
-    const hw = currentHomework();
-    const list = hwSorted();
-    const stats = hw ? hwStats(hw) : null;
-    const picker = list.length
-      ? `<select class="sel hw-pick" id="hwPick" aria-label="选择要登记的作业">${list.map((h) => `<option value="${h.id}" ${hw && h.id === hw.id ? 'selected' : ''}>${esc(h.title)}</option>`).join('')}</select>`
-      : '';
-    const summary = stats
-      ? `<span class="legend"><span><i style="background:var(--green)"></i>已交 ${stats.submitted}/${stats.total}</span><span><i style="background:var(--red)"></i>未交 ${stats.missing}</span>${stats.none ? `<span><i style="background:#b9b9b5"></i>未登记 ${stats.none}</span>` : ''}</span>`
-      : '<span class="legend">还没有作业，点「新建作业」开始登记</span>';
-    if (RO) return `<div class="subbar">${picker}${summary}${list.length ? '<button class="btn btn-light btn-sm" data-act="hw-list">全部作业</button>' : ''}</div>`;
-    const acts = list.length
-      ? `<button class="btn btn-light btn-sm" data-act="hw-all">全部已交</button><button class="btn btn-light btn-sm" data-act="hw-missing">未交名单</button>`
-      : '';
-    return `<div class="subbar">${picker}${summary}${acts}<button class="btn btn-dark btn-sm" data-act="hw-new">${I.plus}新建作业</button></div>`;
   }
   if (Cls.mode === 'seat') {
     if (RO) return `<div class="subbar"><span class="legend">投屏只读 · 排座在办公电脑上操作</span></div>`;
     const un = unseatedStudents().length;
-    return `<div class="subbar"><span class="legend">拖动学生整组换位 · 点两个座位单独互换</span>${un ? `<button class="btn btn-dark btn-sm" data-act="seat-fill">安排未排座 ${un} 人</button>` : ''}<button class="btn btn-light btn-sm" data-act="seat-shuffle">随机打乱</button><button class="btn btn-light btn-sm" data-act="seat-undo" ${Cls.undo ? '' : 'disabled'}>撤销</button><button class="btn btn-light btn-sm" data-act="seat-print">打印座位表</button></div>`;
+    return `<div class="subbar"><span class="legend">拖动学生整组换位 · 点两个座位单独互换</span>${un ? `<button class="btn btn-dark btn-sm" data-act="seat-fill">安排未排座 ${un} 人</button>` : ''}<button class="btn btn-light btn-sm" data-act="layout-open">布局设置</button><button class="btn btn-light btn-sm" data-act="seat-shuffle">随机打乱</button><button class="btn btn-light btn-sm" data-act="seat-undo" ${Cls.undo ? '' : 'disabled'}>撤销</button><button class="btn btn-light btn-sm" data-act="seat-print">打印座位表</button></div>`;
   }
   if (Cls.mode === 'pets') {
     return `<div class="subbar"><span class="legend">投喂 1 分 = 1 点成长 · Lv.4 / Lv.7 / Lv.10 进化</span><button class="btn btn-light btn-sm" data-act="pet-rules">玩法说明</button>${RO ? '<span class="legend">投屏只读 · 投喂在办公电脑上操作</span>' : ''}</div>`;
@@ -2521,11 +2551,6 @@ function renderRail() {
   const rail = $('#rail');
   if (UI.page !== 'class') { rail.innerHTML = ''; return; }
   const total = S.students.length;
-  const att = attToday();
-  const leave = S.students.filter((s) => attOf(s.id) === 'leave').length;
-  const absent = S.students.filter((s) => attOf(s.id) === 'absent').length;
-  const late = S.students.filter((s) => attOf(s.id) === 'late').length;
-  const present = Math.max(0, total - leave - absent);
   const boys = S.students.filter((s) => s.gender === 'M').length;
   const girls = S.students.filter((s) => s.gender === 'F').length;
   const bdays = birthdaySoon(7);
@@ -2533,9 +2558,7 @@ function renderRail() {
   const todo = S.todos.filter((t) => !t.done);
   let h = '';
   h += `<div class="rail-sec"><div class="rail-k"><span>今天</span><span>${esc(S.settings.school)}</span></div><div class="rail-date">${new Date().getMonth() + 1} 月 ${new Date().getDate()} 日 ${weekdayCN()}</div><div class="muted" style="font-size:11.5px;margin-top:2px">第 ${weekNo()} 周 · ${esc(S.settings.className)}</div>
-    <div class="trio"><div><b>${present}</b><span>在勤</span></div><div><b>${boys}</b><span>男生</span></div><div><b>${girls}</b><span>女生</span></div></div>
-    <div class="attbar">${total ? `<i style="flex:${present - late};background:var(--green)"></i><i style="flex:${late};background:var(--blue)"></i><i style="flex:${leave};background:var(--amber)"></i><i style="flex:${absent};background:var(--red)"></i>` : ''}</div>
-    <div class="att-note">${total ? `请假 ${leave} · 缺勤 ${absent} · 迟到 ${late}` : '还没有学生'}</div></div>`;
+    <div class="trio"><div><b>${total}</b><span>全班</span></div><div><b>${boys}</b><span>男生</span></div><div><b>${girls}</b><span>女生</span></div></div></div>`;
   h += `<div class="rail-sec"><div class="rail-k"><span>积分前五</span><button data-act="points-board">积分榜</button></div><div class="mini-list">` +
     (top.length ? top.map(({ s, p }, i) => `<button class="mini-item" data-act="student-view" data-sid="${s.id}">${avatar(s, 28)}<span class="grow">${i + 1}. ${esc(s.name)}</span><span class="pt ${p >= 0 ? 'up' : 'dn'}">${fmtPts(p)}</span></button>`).join('') : '<div class="att-note">暂无积分记录</div>') +
     `</div></div>`;
@@ -2544,14 +2567,6 @@ function renderRail() {
     gw.rows.map((r) => `<button class="mini-item gw-mini" data-act="group-board" title="本周加分 ${fmtPts(r.up)} · 净积分 ${fmtPts(r.net)}">` +
       `<span class="gw-rank">${r.rank}</span><i class="gw-dot" style="background:${r.color}"></i><span class="grow">${esc(r.name)}</span><span class="pt up">${fmtPts(r.up)}</span></button>`).join('') +
     `</div></div>`;
-  const hwRail = hwSorted().slice(0, 2).map((hw) => {
-    const s = hwStats(hw);
-    return `<button class="mini-item" data-act="hw-list" title="${esc(hw.title)} · 已交 ${s.submitted}/${s.total}">
-      <span class="hw-rail-ic">${I.check}</span><span class="grow">${esc(hw.title)}</span>
-      <span class="pt ${s.missing ? 'dn' : 'up'}">${s.missing ? '未交 ' + s.missing : s.rate + '%'}</span></button>`;
-  }).join('');
-  h += `<div class="rail-sec"><div class="rail-k"><span>作业</span><button data-act="hw-list">全部</button></div>` +
-    ((S.homeworks || []).length ? `<div class="mini-list">${hwRail}</div>` : '<div class="att-note">还没有登记作业</div>') + `</div>`;
   h += `<div class="rail-sec"><div class="rail-k"><span>近 7 天生日</span><span>${bdays.length} 人</span></div>` +
     (bdays.length ? bdays.map(({ s, d }) => `<div class="bday-row">${avatar(s, 26)}<span class="nm">${esc(s.name)}</span><span class="d">${d === 0 ? '今天' : d + ' 天后'} · ${ageOf(s.birthday)} 岁</span>${RO ? '' : `<button class="btn btn-light btn-sm" data-act="birthday-wish" data-sid="${s.id}">祝福</button>`}</div>`).join('') : '<div class="att-note">近期没有同学生日</div>') +
     `</div>`;
@@ -2584,10 +2599,13 @@ function renderQuick() {
   const total = S.students.length;
   const tone = { on: ['已同步', 'on'], off: ['重连中', 'off'], locked: ['需访问码', 'locked'], local: ['仅本机', ''] }[SYNC.status] || ['仅本机', ''];
   const chips = allReasons();
+  const editing = !!UI.qEditReasons;
   const chipHtml = chips.map((x) => {
-    const on = x.t === preset.t && +x.d === +preset.d;
-    return `<button class="q-chip ${x.d > 0 ? 'plus' : 'minus'} ${on ? 'on' : ''}" data-act="q-preset" data-t="${esc(x.t)}" data-d="${x.d}">${esc(x.t)} <b>${fmtPts(x.d)}</b></button>`;
+    const on = !editing && x.t === preset.t && +x.d === +preset.d;
+    const act = editing ? 'q-preset-del' : 'q-preset';
+    return `<button class="q-chip ${x.d > 0 ? 'plus' : 'minus'} ${on ? 'on' : ''} ${editing ? 'editing' : ''}" data-act="${act}" data-t="${esc(x.t)}" data-d="${x.d}" title="${editing ? '点击删除「' + esc(x.t) + '」' : '选中「' + esc(x.t) + '」'}">${esc(x.t)} <b>${fmtPts(x.d)}</b>${editing ? '<span class="q-chip-del" aria-hidden="true">×</span>' : ''}</button>`;
   }).join('');
+  const hasHidden = Array.isArray(S.settings.hiddenReasons) && S.settings.hiddenReasons.length > 0;
   const groupHtml = `<button class="${UI.qGroup === 'all' ? 'on' : ''}" data-act="q-group" data-g="all">全部</button>` +
     GROUPS.map((g, i) => `<button class="${String(UI.qGroup) === String(i) ? 'on' : ''}" data-act="q-group" data-g="${i}"><i style="background:${g.color}"></i>${i + 1}组</button>`).join('');
 
@@ -2603,7 +2621,7 @@ function renderQuick() {
       <input id="qSearch" value="${esc(UI.q)}" placeholder="搜姓名 / 学号，选中理由直接加分" autocomplete="off" enterkeyhint="done" autocapitalize="off" spellcheck="false">
       <button class="q-clear" id="qClear" data-act="q-clear" aria-label="清空搜索" ${UI.q ? '' : 'hidden'}>${I.x}</button>
     </div>
-    <div class="q-presets">${chipHtml}<button class="q-chip add" data-act="q-preset-new">＋ 自定义</button></div>
+    <div class="q-presets">${chipHtml}${chips.length ? '' : '<span class="q-presets-empty">暂无理由，可点击添加或恢复默认</span>'}<button class="q-chip add" data-act="q-preset-new">＋ 添加</button><button class="q-chip mgr ${editing ? 'on' : ''}" data-act="q-preset-manage">${editing ? '完成' : '删减'}</button>${editing && hasHidden ? '<button class="q-chip reset" data-act="q-preset-reset">恢复默认</button>' : ''}</div>
   </div>`;
   h += `<div class="q-meta">
     <span>今日 <b id="qToday">${fmtPts(stats.sum)}</b> 分</span><span class="sep">·</span>
@@ -2821,15 +2839,6 @@ function renderSettings() {
     <button class="btn btn-dark" data-act="board-open">编辑公示内容</button>
   </div>
     <div class="board-preview">${BOARD_CATS.map((cat) => `<span class="board-preview-item"><span class="tag ${cat.tone}">${cat.label}</span><b>${boardToday(cat.key).length}</b> 条</span>`).join('')}</div></div>`;
-  const hwList = hwSorted();
-  const hwCur = hwList[0];
-  const hwS = hwCur ? hwStats(hwCur) : null;
-  h += `<div class="panel"><div class="panel-row" style="align-items:flex-start">
-    <div class="grow"><div class="panel-title">作业登记</div><div class="panel-sub">每份作业一张登记表：教室里点学生切换「已交 → 优秀 → 需订正 → 未交」，自动统计未交名单和完成率</div></div>
-    <button class="btn btn-light" data-act="hw-list">全部作业</button>
-    ${RO ? '' : '<button class="btn btn-dark" data-act="hw-new">新建作业</button>'}
-  </div>
-    <div class="board-preview"><span class="board-preview-item">共 <b>${hwList.length}</b> 份</span>${hwS ? `<span class="board-preview-item">最近：<b>${esc(hwCur.title)}</b></span><span class="board-preview-item">已交 <b>${hwS.submitted}/${hwS.total}</b></span><span class="board-preview-item">未交 <b>${hwS.missing}</b></span>` : '<span class="board-preview-item">还没有作业</span>'}</div></div>`;
   const tt = st.timetable || defaultTimetable();
   const ttMine = Object.keys((tt.mine && tt.mine.cells) || {}).length;
   const ttKlass = Object.keys((tt.klass && tt.klass.cells) || {}).length;
@@ -2860,11 +2869,8 @@ function renderSettings() {
     <div class="panel-row" style="margin-top:12px">
       <span class="muted" style="font-size:12px">共 ${schedule.length} 节 · 智慧屏显示正在上 / 下一节</span>
     </div></div>`;
-  h += `<div class="panel"><div class="panel-title">教室布局</div><div class="panel-sub">改完后按原来的顺序重新排座，多出来的同学会回到待排座状态</div>
-    <div class="form-grid">
-      <div class="field"><label>排数（前后）</label><select class="sel" data-chg="rows">${[3, 4, 5, 6, 7, 8, 9, 10].map((n) => `<option value="${n}" ${+st.rows === n ? 'selected' : ''}>${n} 排</option>`).join('')}</select></div>
-      <div class="field"><label>每组人数（左右）</label><select class="sel" data-chg="pairs">${[2, 3, 4, 5, 6, 7].map((n) => `<option value="${n}" ${+st.pairs === n ? 'selected' : ''}>${n} 对同桌 · 每排 ${n * 2} 人</option>`).join('')}</select></div>
-    </div></div>`;
+  h += `<div class="panel"><div class="panel-title">教室布局</div><div class="panel-sub">自定义前后行数、左右大列数、每列几人（同桌人数）及 1 行几个人；修改后按原顺序重排，多出来的同学回到待排座状态</div>
+    ${layoutEditorHtml()}</div>`;
   h += `<div class="panel"><div class="panel-row" style="align-items:flex-start">
     <div class="grow"><div class="panel-title">成绩与 AI 改卷</div><div class="panel-sub">先有标准答案（手录或从参考答案创建），再扫描/拍照学生答题卡交给 AI 批改；分数进入学生个人成绩档案</div></div>
     <button class="btn btn-dark" data-act="nav" data-page="exams">成绩 / AI 改卷</button>
@@ -2879,8 +2885,7 @@ function renderSettings() {
   h += `<div class="panel"><div class="panel-title">使用提示</div><div class="about-list">
     <b>手机</b>：手机和电脑连同一个 Wi-Fi，用 Safari 打开「手机加分」地址，再「分享 → 添加到主屏幕」；快评页搜姓名，选中理由后点学生卡片上的 +1 就能加分，可随时撤销。<br>
     <b>日常</b>：点学生看档案，悬停会回头；空格点一下可以添加学生。<br>
-    <b>考勤</b>：点学生依次切换 出勤 → 请假 → 缺勤 → 迟到。<br>
-    <b>作业</b>：底栏「作业」新建一份，点学生依次切换 已交 → 优秀 → 需订正 → 未交；底栏可看未交名单、全部已交、导出 CSV。<br>
+    <b>错题重考</b>：考试导入成绩后，点「错题重考」可按失分率自动筛错题，一键建重考场次、打印全班重考卷或学生个人错题单，并自动对比原考与重考过关率。<br>
     <b>档案</b>：点学生打开档案，可以记录两位家长联系人、住宿、家庭情况、健康和学习情况；「编辑资料」里补充。<br>
     <b>成长记录</b>：档案抽屉下面选类型（表扬 / 谈话 / 家访 / 获奖 / 其他），写一条记录并标日期；可以逐条删除。<br>
     <b>点评</b>：点学生选加分/扣分理由（支持 0.5 分），分数会飘出来。<br>
@@ -2962,16 +2967,19 @@ function ttTableHtml(tt, view, opts) {
   const start = ttWeekStart();
   const dates = Array.from({ length: days }, (_, i) => addDays(start, i));
   const compact = !!(opts && opts.compact);
-  const head = `<tr><th class="tt-time-col"></th>${dates.map((d, i) => `<th class="${i === todayCol ? 'today' : ''}"><span>${TT_DAYS[i]}</span><em>${fmtMD(d)}${i === todayCol ? ' · 今天' : ''}</em></th>`).join('')}</tr>`;
+  const head = `<tr><th class="tt-time-col"><span>节次</span><em>时间</em></th>${dates.map((d, i) => `<th class="${i === todayCol ? 'today' : ''}"><span>${TT_DAYS[i]}</span><em>${fmtMD(d)}${i === todayCol ? '<i>今天</i>' : ''}</em></th>`).join('')}</tr>`;
   const body = periods.map((p, pi) => {
     const isNowRow = pi === now.cur && todayCol >= 0;
-    return `<tr><td class="tt-time ${isNowRow ? 'now' : ''}"><b>第${pi + 1}节</b><span>${esc(p.start)}</span></td>` +
+    const noonSep = !compact && pi > 0 && minsOf(p.start) >= 12 * 60 && minsOf(periods[pi - 1].start) < 12 * 60
+      ? `<tr class="tt-noon-row"><td colspan="${days + 1}"><span>午休 · 下午课程</span></td></tr>`
+      : '';
+    return noonSep + `<tr><td class="tt-time ${isNowRow ? 'now' : ''}"><b>第${pi + 1}节</b><span>${compact ? esc(p.start) : `${esc(p.start)}–${esc(p.end)}`}</span></td>` +
       dates.map((d, di) => {
         const c = cells[di + '-' + pi];
         const isNow = di === todayCol && pi === now.cur;
         const cls = c ? 'has ' + ttTone(c.subject) : 'empty';
-        return `<td><button class="tt-cell ${cls}${isNow ? ' now' : ''}" data-act="tt-cell" data-day="${di}" data-p="${pi}" ${RO ? 'disabled' : ''} title="${esc(c ? (c.subject || '') + (c.detail ? ' · ' + c.detail : '') : '点此填写')}">` +
-          (c ? `<b>${esc(c.subject || '课程')}</b><span>${esc(c.detail || '')}</span>` : '<b class="tt-none">—</b>') + '</button></td>';
+        return `<td class="${di === todayCol ? 'tt-today-col' : ''}"><button class="tt-cell ${cls}${isNow ? ' now' : ''}" data-act="tt-cell" data-day="${di}" data-p="${pi}" ${RO ? 'disabled' : ''} title="${esc(c ? (c.subject || '') + (c.detail ? ' · ' + c.detail : '') : '点此填写')}">` +
+          (c ? `<span class="tt-subj">${esc(c.subject || '课程')}</span>${c.detail ? `<span class="tt-detail">${esc(c.detail)}</span>` : ''}` : '<span class="tt-none" aria-hidden="true">＋</span>') + '</button></td>';
       }).join('') + '</tr>';
   }).join('');
   return `<div class="tt-table-wrap${compact ? ' compact' : ''}"><table class="tt-table"><thead>${head}</thead><tbody>${body}</tbody></table></div>`;
@@ -3048,6 +3056,11 @@ function renderTimetable() {
   const todayCount = realToday >= 0 ? ttLessonCount(tt, view, realToday) : 0;
   const weekCount = ttWeekCount(tt, view);
   const totalCells = Object.keys((tt[view] && tt[view].cells) || {}).length;
+  const nowPct = realToday >= 0 && now.cur >= 0 && periods[now.cur]
+    ? clamp(((now.mins - minsOf(periods[now.cur].start)) / Math.max(1, minsOf(periods[now.cur].end) - minsOf(periods[now.cur].start))) * 100, 0, 100)
+    : 0;
+  const nowTime = realToday >= 0 && now.cur >= 0 && periods[now.cur] ? `${periods[now.cur].start}–${periods[now.cur].end}` : '';
+  const nextWait = realToday >= 0 && nextIdx >= 0 && periods[nextIdx] ? Math.max(1, minsOf(periods[nextIdx].start) - now.mins) : 0;
   const nowLabel = nowCell ? `${nowCell.subject || '课程'}${nowCell.detail ? ' · ' + nowCell.detail : ''}` : (realToday < 0 ? '今天休息' : now.cur >= 0 ? '这节课没课' : '现在没课');
   const nextLabel = nextCell ? `${periods[nextIdx].start} ${nextCell.subject || '课程'}${nextCell.detail ? ' · ' + nextCell.detail : ''}` : (realToday < 0 ? '今天休息' : '今天没有课了');
   const dates = Array.from({ length: days }, (_, i) => addDays(start, i));
@@ -3056,20 +3069,24 @@ function renderTimetable() {
   const syncTone = { on: ['已同步', 'on'], off: ['重连中', 'off'], locked: ['需访问码', 'locked'], local: ['仅本机', ''] }[SYNC.status] || ['仅本机', ''];
   const mobileGuide = totalCells ? '' : `<div class="tt-m-guide"><b>还没有课程表</b><span>点右上「导入」从 Excel 粘贴，或点任意节次手动填写。</span></div>`;
   const desktop = `<div class="tt-desk">
-    <div class="page-head"><div><h1>课程表</h1><div class="sub">第 ${weekNoAt(start)} 周 · ${fmtMD(start)} – ${fmtMD(addDays(start, days - 1))}</div></div><div class="grow"></div>
-      ${RO ? '' : `<button class="btn btn-light" data-act="tt-import">${I.up}导入课表</button><button class="btn btn-light" data-act="tt-settings">${I.edit}编辑节次</button>`}
+    <div class="page-head">
+      <div><h1>课程表</h1><div class="sub">${esc(S.settings.className)} · 第 ${weekNoAt(start)} 周 · ${fmtMD(start)} – ${fmtMD(addDays(start, days - 1))}</div></div>
+      <div class="grow"></div>
+      ${RO ? '' : `<button class="btn btn-light" data-act="tt-import">${I.up}导入课表</button><button class="btn btn-dark" data-act="tt-settings">${I.edit}编辑节次</button>`}
     </div>
-    <div class="tt-seg-row">${seg}<span class="muted">两套课表共用同一套作息时间；切换只换内容</span></div>
+    <div class="tt-toolbar">
+      <div class="tt-seg-row">${seg}<span class="muted">两套课表共用同一套作息时间</span></div>
+      <div class="tt-weekbar"><button class="nav" data-act="tt-week" data-d="-1" aria-label="上一周">‹</button><span class="wk">第 ${weekNoAt(start)} 周 <span>${fmtMD(start)}–${fmtMD(addDays(start, days - 1))}</span></span><button class="nav" data-act="tt-week" data-d="1" aria-label="下一周">›</button><button class="today" data-act="tt-today">回到今天</button></div>
+    </div>
     <div class="tt-summary">
-      <div class="tt-sum-card"><span>今天</span><b>${realToday >= 0 ? todayCount + ' 节' : '休息'}</b></div>
-      <div class="tt-sum-card hot"><span>现在${now.cur >= 0 ? ' · 第 ' + (now.cur + 1) + ' 节' : ''}</span><b>${esc(nowLabel)}</b></div>
-      <div class="tt-sum-card next"><span>下一节</span><b>${esc(nextLabel)}</b></div>
-      <div class="tt-sum-card"><span>本周</span><b>${weekCount} 节</b></div>
+      <div class="tt-sum-card"><span>今日课程<em>${realToday >= 0 ? TT_DAYS[realToday] : '周末'}</em></span><b>${realToday >= 0 ? todayCount + ' 节' : '休息'}</b></div>
+      <div class="tt-sum-card hot${realToday >= 0 && now.cur >= 0 ? ' live' : ''}"><span>${realToday >= 0 && now.cur >= 0 ? '<i></i>正在上课 · 第 ' + (now.cur + 1) + ' 节' : '当前时段'}<em>${esc(nowTime)}</em></span><b>${esc(nowLabel)}</b>${realToday >= 0 && now.cur >= 0 ? `<div class="tt-sum-bar"><i style="width:${nowPct.toFixed(1)}%"></i></div>` : ''}</div>
+      <div class="tt-sum-card next"><span>下一节${nextWait ? `<em>${nextWait} 分钟后</em>` : ''}</span><b>${esc(nextLabel)}</b></div>
+      <div class="tt-sum-card"><span>本周课时<em>${ttViewName(view)}</em></span><b>${weekCount} 节</b></div>
     </div>
-    <div class="tt-weekbar"><button class="nav" data-act="tt-week" data-d="-1" aria-label="上一周">‹</button><span class="wk">第 ${weekNoAt(start)} 周 <span>${fmtMD(start)} – ${fmtMD(addDays(start, days - 1))}</span></span><button class="nav" data-act="tt-week" data-d="1" aria-label="下一周">›</button><button class="today" data-act="tt-today">回到今天</button></div>
     ${guide}
     ${ttTableHtml(tt, view)}
-    <div class="tt-hint"><span>点任意格子修改</span><span>科目 / 班级 / 老师都会保存在本机</span><span>手机打开底部「课表」随时查看</span></div>
+    <div class="tt-hint"><span>点任意格子修改或清空</span><span>上午 / 下午按时间自动分隔</span><span>手机端打开底部「课表」实时同步查看</span></div>
   </div>`;
   const mobile = `<div class="tt-mobile">
     <div class="tt-m-head"><div><h1>课程表</h1><div class="sub">第 ${weekNoAt(start)} 周 · ${esc(S.settings.className)}</div></div><div class="grow"></div>
@@ -3413,6 +3430,11 @@ function normalizeExam(e, ids, defaultSubject) {
       answer: String((k && k.answer) || '').trim().slice(0, 500),
       kp: String((k && k.kp) || '').trim().slice(0, 40)
     };
+    if (k && k.stem) out.stem = String(k.stem).trim().slice(0, 600);
+    if (k && +k.sourceNo > 0) out.sourceNo = Math.floor(+k.sourceNo);
+    if ((type === 'experiment' || type === 'calc') && k && typeof k.drawImage === 'string' && k.drawImage.startsWith('data:image/')) {
+      out.drawImage = k.drawImage.slice(0, 400000);
+    }
     if (type === 'fill') {
       let parts = null;
       if (Array.isArray(k.parts) && k.parts.length) {
@@ -3439,6 +3461,7 @@ function normalizeExam(e, ids, defaultSubject) {
         ? k.blankScores.slice(0, blanks).map((x) => r1(+x || 0))
         : splitScore(score, blanks);
       if (out.blankScores.length < blanks) while (out.blankScores.length < blanks) out.blankScores.push(0);
+      if (k && k.widthMode === 'full') out.widthMode = 'full';
     }
     return out;
   });
@@ -3472,6 +3495,25 @@ function normalizeExam(e, ids, defaultSubject) {
     choiceScore, key, scores, createdAt: +e.createdAt || Date.now(), updatedAt: +e.updatedAt || Date.now()
   };
   if (e.card && e.card.template) out.card = e.card;
+  if (e.retestOf) out.retestOf = String(e.retestOf).trim();
+  if (e.retestStrategy) out.retestStrategy = String(e.retestStrategy).trim().slice(0, 16);
+  if (e.wrongSamples && typeof e.wrongSamples === 'object') {
+    const ws = {};
+    let totalSamples = 0;
+    Object.keys(e.wrongSamples).forEach((noKey) => {
+      if (totalSamples >= 18) return;
+      const arr = Array.isArray(e.wrongSamples[noKey]) ? e.wrongSamples[noKey] : [];
+      const clean = arr.filter((x) => x && typeof x.img === 'string' && x.img.startsWith('data:image/') && x.img.length <= 160000)
+        .slice(0, 3)
+        .map((x) => ({
+          img: x.img,
+          got: x.got != null ? r1(+x.got || 0) : null,
+          note: String(x.note || '').trim().slice(0, 80)
+        }));
+      if (clean.length) { ws[noKey] = clean; totalSamples += clean.length; }
+    });
+    if (Object.keys(ws).length) out.wrongSamples = ws;
+  }
   return out;
 }
 function examById(id) { return (S.exams || []).find((e) => e.id === id) || null; }
@@ -3570,8 +3612,15 @@ function answerMatches(key, ans) {
     return choices.some((c) => /^[A-D]+$/.test(c) && Array.from(c).sort().join('') === sa);
   }
   if (/^-?\d+(\.\d+)?$/.test(a)) {
+    // 物理估读精度保护：若标准答案带小数位（如 10.0、2.20），学生必须保留相同小数位数，不可用 10 替代 10.0
+    const aDec = a.includes('.') ? a.split('.')[1].length : 0;
     const na = +a;
-    return choices.some((c) => /^-?\d+(\.\d+)?$/.test(c) && +c === na);
+    return choices.some((c) => {
+      if (!/^-?\d+(\.\d+)?$/.test(c)) return false;
+      const cDec = c.includes('.') ? c.split('.')[1].length : 0;
+      if (cDec > 0 && aDec !== cDec) return false;
+      return +c === na;
+    });
   }
   return false;
 }
@@ -3747,6 +3796,8 @@ function openScan(id) {
   UI.scanProgress = '';
   UI.scanStatus = null;
   UI.scanSubjective = {};
+  UI.scanPdfBusy = false;
+  UI.scanPdfInfo = '';
   UI.page = 'scan';
   render();
   refreshScanStatus();
@@ -3809,15 +3860,73 @@ async function openScanQR(e) {
   }
 }
 async function addScanPhotos(files) {
-  const room = 55 - UI.scanImages.length;
-  if (room <= 0) { toast('一次最多 55 张，分批识别即可'); return; }
+  const room = 120 - UI.scanImages.length;
+  if (room <= 0) { toast('一次最多 120 张，分批识别即可'); return; }
   const list = Array.from(files || []).slice(0, room);
   for (const f of list) {
     try { UI.scanImages.push({ file: f, url: URL.createObjectURL(f) }); }
     catch (e) { toast('有一张图片读取失败'); }
   }
-  if ((files || []).length > room) toast('超过 55 张，已取前 ' + room + ' 张');
+  if ((files || []).length > room) toast('超过 120 张，已取前 ' + room + ' 张');
   renderScan();
+}
+function fileToDataURL(file) {
+  return new Promise((resolve, reject) => {
+    const rd = new FileReader();
+    rd.onload = () => resolve(String(rd.result || ''));
+    rd.onerror = () => reject(new Error('文件读取失败'));
+    rd.readAsDataURL(file);
+  });
+}
+function dataUrlToBlob(dataUrl) {
+  const s = String(dataUrl || '');
+  const comma = s.indexOf(',');
+  if (comma < 0) throw new Error('图片数据格式不对');
+  const head = s.slice(0, comma);
+  const mime = (head.match(/data:([^;]+)/) || [])[1] || 'image/jpeg';
+  const bin = atob(s.slice(comma + 1));
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return new Blob([arr], { type: mime });
+}
+async function importScanPdf(file) {
+  if (!file) return;
+  if (!serverAPI()) { toast('请用 server.js 启动工作台'); return; }
+  if (UI.scanRunning || UI.scanPdfBusy) return;
+  UI.scanPdfBusy = true;
+  UI.scanError = '';
+  UI.scanPdfInfo = '正在读取 ' + (file.name || 'PDF') + '…';
+  renderScan();
+  try {
+    const dataUrl = await fileToDataURL(file);
+    const r = await fetch(apiURL('/api/omr/pdf'), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pdf: dataUrl })
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d || !Array.isArray(d.pages)) throw new Error(d.message || 'PDF 拆页失败');
+    if (!d.pages.length) throw new Error('PDF 里没有可用页面');
+    if (d.pages.length > 120) throw new Error('PDF 超过 120 页，请分批上传');
+    (UI.scanImages || []).forEach((x) => { try { URL.revokeObjectURL(x.url); } catch (e) { } });
+    UI.scanImages = [];
+    UI.scanResults = [];
+    UI.scanRetake = [];
+    UI.scanSubjective = {};
+    for (const p of d.pages) {
+      const f = new File([dataUrlToBlob(p.image)], 'page-' + p.page + '.jpg', { type: 'image/jpeg' });
+      UI.scanImages.push({ file: f, url: URL.createObjectURL(f) });
+    }
+    const skipped = (d.skipped || []).length;
+    UI.scanPdfInfo = '已拆出 ' + d.pages.length + ' 页' + (skipped ? '，跳过 ' + skipped + ' 张空白页' : '');
+    UI.scanPdfBusy = false;
+    renderScan();
+    if (UI.scanAuto) await startScan({ autoApply: true });
+  } catch (err) {
+    UI.scanPdfBusy = false;
+    UI.scanPdfInfo = '';
+    UI.scanError = err.message || 'PDF 导入失败';
+    renderScan();
+  }
 }
 function scanScore(e, answers) {
   let score = 0, correct = 0, total = 0;
@@ -3833,9 +3942,11 @@ function renderScan() {
   const e = scanExam();
   if (!e) { UI.page = 'exams'; render(); return; }
   const st = UI.scanStatus;
+  const stale = !!(st && st.available && st.health && String(st.health.serviceVersion || '').startsWith('0.2'));
   const statusTag = !st ? '<span class="tag">检查 OMR 服务…</span>'
-    : st.available ? '<span class="tag green">OMR 服务已连接</span>'
-      : '<span class="tag amber">OMR 服务未连接</span>';
+    : !st.available ? '<span class="tag amber">OMR 服务未连接</span>'
+      : stale ? '<span class="tag amber">OMR 服务需重启才能用 PDF</span>'
+        : '<span class="tag green">OMR 服务已连接</span>';
   const photos = UI.scanImages.map((item, i) => `<div class="ai-photo"><img src="${item.url}" alt="答卷 ${i + 1}"><button data-act="scan-photo-rm" data-i="${i}" title="移除">${I.x}</button></div>`).join('');
   const results = UI.scanResults || [];
   const byStudent = {};
@@ -3876,19 +3987,65 @@ function renderScan() {
       ${sug.error ? `<div class="ai-error">${esc(sug.error)}</div>` : ''}
     </div>`;
   }).join('');
-  const retakes = (UI.scanRetake || []).map((r) => `<div class="flag red"><b>第 ${r.i + 1} 张</b><span>${esc(r.reason || '识别失败')}，请重拍这张。</span></div>`).join('');
-  let h = `<div class="main-scroll"><div class="page-head"><div><button class="btn btn-light btn-sm" data-act="scan-back">‹ 返回</button><h1 style="margin-top:10px">扫描阅卷</h1><div class="sub">${esc(e.name)} · ${e.card ? e.card.pages + ' 页模板' : '还没有模板'} · 选择题自动判分；主观题裁图后可 AI 评分，确认后一起写入</div></div><div class="grow"></div><button class="btn btn-light btn-sm" data-act="scan-qr">手机扫描</button>${statusTag}</div>`;
+  const roster = examRoster(e);
+  const retakes = (UI.scanRetake || []).map((r, idx) => {
+    if (r.bindable) {
+      const opts = roster.map((s) => `<option value="${s.id}">${esc((s.no ? s.no + ' ' : '') + s.name)}</option>`).join('');
+      return `<div class="scan-bind-card">
+        ${r.url ? `<img src="${r.url}" alt="第 ${r.i + 1} 张">` : ''}
+        <div class="scan-bind-body">
+          <div class="scan-bind-title"><b>第 ${r.i + 1} 张</b>（第 ${r.page || 1} 页 · 免重拍直接绑定）</div>
+          <div class="muted" style="font-size:11.5px;margin:2px 0 8px">${esc(r.reason || '学号未读出')}</div>
+          <div class="panel-row" style="gap:6px;flex-wrap:wrap">
+            <select class="sel" id="scanBindSel-${idx}" style="max-width:190px;height:32px"><option value="">选择对应学生…</option>${opts}</select>
+            <button class="btn btn-dark btn-sm" data-act="scan-bind" data-idx="${idx}">绑定该生</button>
+          </div>
+        </div>
+      </div>`;
+    }
+    return `<div class="flag red"><b>第 ${r.i + 1} 张</b><span>${esc(r.reason || '识别失败')}，请重拍这张。</span></div>`;
+  }).join('');
+  const subjSidsAll = Object.keys(subjByStudent);
+  const subjFailedCount = subjSidsAll.filter((sid) => UI.scanSubjective[sid] && UI.scanSubjective[sid].error).length;
+  const subjPendingCount = subjSidsAll.filter((sid) => {
+    const sug = UI.scanSubjective[sid];
+    return !sug || (!sug.running && !(sug.items || []).length);
+  }).length;
+  const fillClusters = scanFillClusters(e);
+  const clusterHtml = fillClusters.length ? `<div class="scan-cluster-wrap">
+    <div class="panel-title" style="font-size:12.5px;margin-top:16px">填空题 / 实验空 · 全班答案聚类复核</div>
+    <div class="panel-sub" style="margin-bottom:8px">严格保留物理估读精度（如 10.0 不会自动放行 10）。遇到合理近义写法，点「+ 设为可接受」全班瞬间自动改判并重算总分。</div>
+    ${fillClusters.map((c) => `<div class="scan-cluster-card">
+      <div class="scan-cluster-head"><b>第 ${c.no} 题 · 空 ${c.bi + 1}</b><span class="muted">标准答案：${esc(c.std || '未填写')}</span></div>
+      <div class="scan-cluster-pills">${c.groups.map((g) => g.ok
+        ? `<span class="scan-c-pill ok"><b>${esc(g.text)}</b><em>${g.count}人</em>✓</span>`
+        : `<span class="scan-c-pill bad"><b>${esc(g.text)}</b><em>${g.count}人</em><button type="button" data-act="scan-cluster-accept" data-no="${c.no}" data-bi="${c.bi}" data-ans="${esc(g.text)}">+ 设为可接受</button></span>`
+      ).join('')}</div>
+    </div>`).join('')}
+  </div>` : '';
+  const reviewHtml = renderScanReviewQueue(e, subjByStudent);
+  let h = `<div class="main-scroll"><div class="page-head"><div><button class="btn btn-light btn-sm" data-act="scan-back">‹ 返回</button><h1 style="margin-top:10px">扫描阅卷</h1><div class="sub">${esc(e.name)} · ${e.card ? e.card.pages + ' 页模板' : '还没有模板'} · 上传整班 PDF 自动拆页判分；主观题可自动 AI 评分，错了去成绩表改</div></div><div class="grow"></div><button class="btn btn-light btn-sm" data-act="scan-qr">手机扫描</button>${statusTag}</div>`;
   if (!e.card || !e.card.template) {
     h += `<div class="empty-state"><b>还没有答题卡模板</b>先到考试页点「打印答题卡」，再回来扫描。</div></div>`;
     $('#main').innerHTML = h; return;
   }
+  h += `<div class="panel"><div class="panel-title">整班 PDF 自动阅卷</div>
+    <div class="panel-sub">手机扫描成一个 PDF 后直接上传：自动拆页、识别学号和选择题，识别完自动写入成绩；错了去成绩表改。</div>
+    <input type="file" id="scanPdfFile" accept="application/pdf,.pdf" hidden>
+    <div class="panel-row" style="flex-wrap:wrap">
+      <button class="btn btn-dark btn-sm" data-act="scan-pdf-pick" ${UI.scanRunning || UI.scanPdfBusy ? 'disabled' : ''}>${I.up}选择 PDF</button>
+      <div class="seg"><button class="${UI.scanAuto ? 'on' : ''}" data-act="scan-auto" data-key="apply">自动写入成绩</button><button class="${UI.scanAutoAI ? 'on' : ''}" data-act="scan-auto" data-key="ai">AI 评分主观题</button></div>
+      <span class="muted" style="font-size:12px">${UI.scanPdfInfo ? esc(UI.scanPdfInfo) : '支持 1–150 页，空白页自动跳过'}</span>
+    </div>
+    ${UI.scanPdfBusy ? `<div class="ai-running"><i></i>正在拆 PDF，请稍候…</div>` : ''}
+  </div>`;
   h += `<div class="panel"><div class="panel-title">1. 选择照片</div>
-    <div class="panel-sub">学生填好的答题卡拍照/上传；每张一页，自动读学号编号和页号。最多 55 张一批。</div>
+    <div class="panel-sub">学生填好的答题卡拍照/上传；每张一页，自动读学号编号和页号。最多 120 张一批。</div>
     <input type="file" id="scanPhotoFile" accept="image/*" multiple hidden>
     <input type="file" id="scanCameraFile" accept="image/*" capture="environment" hidden>
-    <div class="panel-row" style="flex-wrap:wrap"><button class="btn btn-light btn-sm" data-act="scan-camera">${I.up}拍照</button><button class="btn btn-light btn-sm" data-act="scan-photo-pick">${I.up}相册多选</button><span class="muted" style="font-size:12px">已选 ${UI.scanImages.length} / 55 张</span><span class="grow"></span><button class="btn btn-dark btn-sm" data-act="scan-run" ${UI.scanImages.length && !UI.scanRunning ? '' : 'disabled'}>${UI.scanRunning ? '识别中…' : '开始识别'}</button></div>
+    <div class="panel-row" style="flex-wrap:wrap"><button class="btn btn-light btn-sm" data-act="scan-camera">${I.up}拍照</button><button class="btn btn-light btn-sm" data-act="scan-photo-pick">${I.up}相册多选</button><span class="muted" style="font-size:12px">已选 ${UI.scanImages.length} / 120 张</span><span class="grow"></span><button class="btn btn-dark btn-sm" data-act="scan-run" ${UI.scanImages.length && !UI.scanRunning ? '' : 'disabled'}>${UI.scanRunning ? '识别中…' : '开始识别'}</button></div>
     ${photos ? `<div class="ai-photos">${photos}</div>` : ''}
-    ${UI.scanProgress ? `<div class="ai-running"><i></i>${esc(UI.scanProgress)}</div>` : ''}
+    ${UI.scanProgress ? `<div class="ai-running" id="scanProgress"><i></i>${esc(UI.scanProgress)}</div>` : ''}
     ${UI.scanError ? `<div class="ai-error">${esc(UI.scanError)}</div>` : ''}
   </div>`;
   if (results.length || (UI.scanRetake || []).length) {
@@ -3896,12 +4053,23 @@ function renderScan() {
       <div class="panel-sub">选择题自动判分；主观题裁图后可让 AI 评分，确认后一起写入。</div>
       ${retakes}
       ${rows ? `<div class="ai-table-wrap"><table class="ai-table"><thead><tr><th>学生</th><th>学号</th><th>页</th><th>客观分</th><th>正确</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<div class="hint">还没有匹配到学生的结果。</div>'}
-      ${subjCards ? `<div class="panel-title" style="font-size:12px;margin-top:16px">主观题</div>${subjCards}` : ''}
+      ${subjCards ? `<div class="panel-row" style="margin-top:16px;gap:8px;flex-wrap:wrap"><div class="panel-title" style="font-size:12px;margin:0">主观题（${subjSidsAll.length} 人）</div><span class="grow"></span>
+        ${subjFailedCount ? `<button class="btn btn-light btn-sm" data-act="scan-ai-retry" ${AI_CFG.configured && !UI.scanAiBatch ? '' : 'disabled'}>重试失败项 (${subjFailedCount})</button>` : ''}
+        <button class="btn btn-dark btn-sm" data-act="scan-ai-all" ${AI_CFG.configured && subjPendingCount && !UI.scanAiBatch ? '' : 'disabled'}>${UI.scanAiBatch ? '并发评分中…' : `并发 AI 评分全部 (${subjPendingCount || subjSidsAll.length})`}</button>
+      </div>${subjCards}` : ''}
+      ${clusterHtml}
+      ${reviewHtml}
       <div class="panel-row" style="margin-top:12px;justify-content:flex-end"><button class="btn btn-dark" data-act="scan-apply" ${rows || subjCards ? '' : 'disabled'}>写入成绩</button></div>
     </div>`;
   }
   h += `</div>`;
   $('#main').innerHTML = h;
+  const pdf = $('#scanPdfFile');
+  if (pdf) pdf.addEventListener('change', async () => {
+    const f = Array.from(pdf.files || [])[0];
+    pdf.value = '';
+    if (f) await importScanPdf(f);
+  });
   const file = $('#scanPhotoFile');
   if (file) file.addEventListener('change', async () => {
     const files = Array.from(file.files || []);
@@ -3913,6 +4081,12 @@ function renderScan() {
     const files = Array.from(cam.files || []);
     cam.value = '';
     await addScanPhotos(files);
+  });
+  $$('.scan-rev-score').forEach((inp) => {
+    inp.addEventListener('change', () => {
+      updateScanReviewScore(inp.dataset.revSid, +inp.dataset.revNo, inp.value);
+      toast('已更新得分');
+    });
   });
 }
 async function callOMR(image, page, template) {
@@ -3930,7 +4104,7 @@ async function callOMR(image, page, template) {
   }
   return d;
 }
-async function startScan() {
+async function startScan(opts = {}) {
   const e = scanExam();
   if (!e || !e.card || !e.card.template) { toast('先打印答题卡'); return; }
   if (UI.scanRunning) return;
@@ -3974,7 +4148,11 @@ async function startScan() {
       const hits = no ? examRoster(e).filter((s) => rollNoOf(s) === no) : [];
       if (!no || hits.length !== 1) {
         const why = !no ? '学号没涂或读不出' : (hits.length ? '编号 ' + no + ' 有重复' : '编号 ' + no + ' 不在名单里');
-        UI.scanRetake.push({ i, reason: why + '，请核对学号或重拍' });
+        UI.scanRetake.push({
+          i, reason: why + '，可直接选择学生绑定',
+          bindable: true, url: item.url || '',
+          page: d.page, answers: d.answers || {}, flags: d.flags || [], quality: d.quality || {}, subjective: d.subjective || []
+        });
         continue;
       }
       UI.scanResults.push({
@@ -3988,8 +4166,168 @@ async function startScan() {
   }
   UI.scanRunning = false;
   UI.scanProgress = '';
+  const auto = opts && opts.autoApply != null ? opts.autoApply : UI.scanAuto;
+  if (auto && UI.scanResults.length) {
+    await autoApplyScanResults();
+    return;
+  }
   renderScan();
   toast(UI.scanResults.length ? '识别完成：' + UI.scanResults.length + ' 张可用' : '没有识别出可用答卷，请检查照片');
+}
+async function runScanSubjectiveBatch(sids, opts = {}) {
+  const e = scanExam();
+  if (!e || !sids.length) return;
+  if (!AI_CFG.configured) { toast('没有配置 AI，请先在「设置 → AI 接口」配置'); return; }
+  if (UI.scanAiBatch) return;
+  UI.scanAiBatch = true;
+  let done = 0;
+  const total = sids.length;
+  const concurrency = Math.min(3, total);
+  let cursor = 0;
+  UI.scanProgress = `AI 并发评分 0 / ${total}（${concurrency} 路并发）…`;
+  updateScanProgress();
+  async function worker() {
+    while (cursor < total) {
+      const idx = cursor++;
+      const sid = sids[idx];
+      const s = examStudent(e, sid);
+      try {
+        await gradeScanSubjective(sid, { quiet: true, retryBusy: true });
+      } catch (err) { }
+      done++;
+      UI.scanProgress = `AI 并发评分 ${done} / ${total}：刚完成 ${s ? s.name : ''}`;
+      updateScanProgress();
+    }
+  }
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  UI.scanAiBatch = false;
+  UI.scanProgress = '';
+  if (!opts.skipRender) renderScan();
+}
+function bindScanRetake(idx) {
+  const e = scanExam();
+  if (!e) return;
+  const r = (UI.scanRetake || [])[idx];
+  if (!r || !r.bindable) return;
+  const sel = $('#scanBindSel-' + idx);
+  const sid = sel ? sel.value : '';
+  if (!sid) { toast('请先选择要绑定的学生'); return; }
+  const s = examStudent(e, sid);
+  if (!s) { toast('找不到该学生'); return; }
+  UI.scanResults.push({
+    sid: s.id, code: rollNoOf(s) || '', page: r.page,
+    answers: r.answers || {}, flags: r.flags || [], quality: r.quality || {},
+    subjective: r.subjective || []
+  });
+  UI.scanRetake.splice(idx, 1);
+  renderScan();
+  toast(`已绑定给 ${s.name}，可直接评分或写入成绩`);
+}
+function scanFillClusters(e) {
+  if (!e) return [];
+  const fillKeys = (e.key || []).filter((k) => k.type === 'fill');
+  if (!fillKeys.length) return [];
+  const out = [];
+  fillKeys.forEach((k) => {
+    const blanks = fillBlankCount(k);
+    const stds = fillBlankAnswers(k);
+    for (let bi = 0; bi < blanks; bi++) {
+      const map = new Map();
+      const seenSid = new Set();
+      Object.keys(UI.scanSubjective || {}).forEach((sid) => {
+        const sug = UI.scanSubjective[sid];
+        if (!sug || !Array.isArray(sug.items)) return;
+        const it = sug.items.find((x) => +x.no === +k.no);
+        if (!it || !Array.isArray(it.blanks)) return;
+        const txt = String(it.blanks[bi] || '').trim();
+        if (!txt) return;
+        seenSid.add(sid);
+        map.set(txt, (map.get(txt) || 0) + 1);
+      });
+      Object.keys(e.scores || {}).forEach((sid) => {
+        if (seenSid.has(sid)) return;
+        const ans = e.scores[sid] && e.scores[sid].answers && e.scores[sid].answers[k.no];
+        if (!ans) return;
+        const segs = splitFillAnswer(ans);
+        const txt = String(segs[bi] || '').trim();
+        if (!txt) return;
+        map.set(txt, (map.get(txt) || 0) + 1);
+      });
+      if (!map.size) continue;
+      const groups = Array.from(map.entries())
+        .map(([text, count]) => ({ text, count, ok: !!(stds[bi] && answerMatches(stds[bi], text)) }))
+        .sort((a, b) => (a.ok === b.ok ? b.count - a.count : (a.ok ? 1 : -1)));
+      if (groups.some((g) => !g.ok)) {
+        out.push({ no: k.no, bi, std: stds[bi] || '', groups });
+      }
+    }
+  });
+  return out;
+}
+function acceptFillClusterAnswer(no, bi, ansText) {
+  const e = scanExam();
+  if (!e) return;
+  const k = (e.key || []).find((x) => +x.no === +no && x.type === 'fill');
+  if (!k) return;
+  const add = String(ansText || '').trim();
+  if (!add) return;
+  const stds = fillBlankAnswers(k);
+  const cur = String(stds[bi] || '').trim();
+  const alts = cur ? cur.split(/[；;]/).map((x) => x.trim()).filter(Boolean) : [];
+  if (!alts.some((a) => normAnswer(a) === normAnswer(add))) {
+    alts.push(add);
+    stds[bi] = alts.join('；');
+    k.blankAnswers = stds;
+    k.answer = stds.join('|');
+  }
+  let updated = 0;
+  Object.keys(UI.scanSubjective || {}).forEach((sid) => {
+    const sug = UI.scanSubjective[sid];
+    if (!sug || !Array.isArray(sug.items)) return;
+    sug.items.forEach((it) => {
+      if (+it.no === +no && Array.isArray(it.blanks)) {
+        const nextScore = fillScoreOf(k, it.blanks.join('|'));
+        if (nextScore !== it.score) { it.score = nextScore; updated++; }
+      }
+    });
+  });
+  Object.keys(e.scores || {}).forEach((sid) => {
+    const rec = e.scores[sid];
+    if (!rec || !rec.answers || !rec.answers[k.no]) return;
+    rec.items[k.no] = fillScoreOf(k, rec.answers[k.no]);
+    recalcExamStudent(e, sid);
+    updated++;
+  });
+  e.updatedAt = Date.now();
+  save();
+  renderScan();
+  toast(`已将「${add}」加入第 ${no} 题空 ${bi + 1} 可接受答案，已自动重算得分`);
+}
+async function autoApplyScanResults() {
+  const e = scanExam();
+  if (!e) return;
+  const byStudent = {};
+  UI.scanResults.forEach((r) => { if (r.sid) (byStudent[r.sid] = byStudent[r.sid] || []).push(r); });
+  const sids = Object.keys(byStudent).filter((sid) => {
+    const list = byStudent[sid];
+    return list.some((r) => Object.keys(r.answers || {}).length > 0) ||
+      list.some((r) => (r.subjective || []).length > 0);
+  });
+  const subjSids = sids.filter((sid) => byStudent[sid].some((r) => (r.subjective || []).length > 0));
+  if (UI.scanAutoAI && subjSids.length) {
+    if (!AI_CFG.configured) {
+      toast('没有配置 AI，主观题先留空，可到成绩表补录');
+    } else {
+      await runScanSubjectiveBatch(subjSids, { skipRender: true });
+      renderScan();
+    }
+  }
+  applyScanResults({ silent: true, stay: true });
+}
+function updateScanProgress() {
+  const el = document.getElementById('scanProgress');
+  if (el) { el.innerHTML = '<i></i>' + esc(UI.scanProgress); return; }
+  renderScan();
 }
 function parseSubjectiveReply(text, keys) {
   let s = String(text || '').trim().replace(/```(?:json)?/gi, '').replace(/```/g, '').trim();
@@ -4013,10 +4351,88 @@ function parseSubjectiveReply(text, keys) {
       return { no: k.no, score: fillScoreOf(k, ans), note, blanks };
     }
     const score = clamp(roundHalf(it && it.score != null ? +it.score : 0), 0, +k.score || 0);
-    return { no: k.no, score, note };
+    const rawConf = it && it.confidence != null ? +it.confidence : NaN;
+    const confidence = isFinite(rawConf) ? clamp(Math.round(rawConf * 100) / 100, 0, 1) : (score > 0 && score < (+k.score || 0) ? 0.75 : 0.9);
+    const uncertain = confidence < 0.85 || /看不清|模糊|存疑|无法辨认/.test(note);
+    return { no: k.no, score, note, confidence, uncertain };
   });
 }
-async function gradeScanSubjective(sid) {
+function renderScanReviewQueue(e, subjByStudent) {
+  const bigKeys = (e.key || []).filter((k) => k.type === 'experiment' || k.type === 'calc');
+  if (!bigKeys.length) return '';
+  const showAll = !!UI.scanReviewAll;
+  const groups = [];
+  let totalDoubt = 0;
+  let totalAll = 0;
+  bigKeys.forEach((k) => {
+    const entries = [];
+    Object.keys(UI.scanSubjective || {}).forEach((sid) => {
+      const sug = UI.scanSubjective[sid];
+      if (!sug || !Array.isArray(sug.items)) return;
+      const it = sug.items.find((x) => +x.no === +k.no);
+      if (!it) return;
+      const s = examStudent(e, sid);
+      if (!s) return;
+      const crops = subjByStudent[sid] || [];
+      const crop = crops.find((c) => +c.no === +k.no);
+      const isDoubt = !!(it.uncertain || (it.confidence != null && it.confidence < 0.85) || (it.score > 0 && it.score < (+k.score || 0)));
+      totalAll++;
+      if (isDoubt) totalDoubt++;
+      if (!showAll && !isDoubt) return;
+      entries.push({ sid, s, it, crop, isDoubt });
+    });
+    if (entries.length) groups.push({ k, entries });
+  });
+  if (!totalAll) return '';
+  return `<div class="scan-review-wrap">
+    <div class="panel-row" style="margin-top:16px;gap:8px;flex-wrap:wrap">
+      <div class="panel-title" style="font-size:12.5px;margin:0">按题横向复核（实验 / 计算大题）</div>
+      <span class="tag ${totalDoubt ? 'amber' : 'green'}">${totalDoubt ? `待复核 ${totalDoubt} 份 / 共 ${totalAll} 份` : `全部 ${totalAll} 份高置信度通过`}</span>
+      <span class="grow"></span>
+      <button class="btn btn-light btn-sm" data-act="scan-review-toggle">${showAll ? '只看待复核' : `展开全部 (${totalAll})`}</button>
+    </div>
+    <div class="panel-sub" style="margin-bottom:8px">高置信度（≥85%）自动通过；低置信度或给半分的自动标黄进入待复核队列，在右侧输入框敲数字即可直接改分。</div>
+    ${!groups.length ? `<div class="hint">当前没有低置信度或存疑大题，可直接写入成绩。</div>` : groups.map((g) => `<div class="scan-rev-group">
+      <div class="scan-rev-head"><b>第 ${g.k.no} 题 · ${qTypeDef(g.k.type).label}（满分 ${g.k.score} 分）</b><span class="muted">评分要点：${esc((g.k.answer || '未填写').slice(0, 80))}</span></div>
+      <div class="scan-rev-list">${g.entries.map((en) => {
+        const pct = Math.round((en.it.confidence != null ? en.it.confidence : 0.9) * 100);
+        return `<div class="scan-rev-item ${en.isDoubt ? 'doubt' : ''}">
+          ${en.crop && en.crop.image ? `<img src="${en.crop.image}" alt="${esc(en.s.name)} 第${g.k.no}题">` : ''}
+          <div class="scan-rev-meta">
+            <div class="panel-row" style="gap:6px">
+              <b>${esc(en.s.name)}</b>
+              <span class="tag ${pct >= 85 ? 'green' : 'amber'}">置信度 ${pct}%</span>
+              <span class="grow"></span>
+              <label style="font-size:11.5px;color:var(--ink3)">得分</label>
+              <input class="inp scan-rev-score" type="number" min="0" max="${g.k.score}" step="0.5" value="${en.it.score}" data-rev-sid="${en.sid}" data-rev-no="${g.k.no}">
+              <span class="muted" style="font-size:11.5px">/ ${g.k.score}</span>
+            </div>
+            ${en.it.note ? `<div class="muted" style="font-size:11.5px;margin-top:4px">${esc(en.it.note)}</div>` : ''}
+          </div>
+        </div>`;
+      }).join('')}</div>
+    </div>`).join('')}
+  </div>`;
+}
+function updateScanReviewScore(sid, no, val) {
+  const e = scanExam();
+  if (!e) return;
+  const k = (e.key || []).find((x) => +x.no === +no);
+  if (!k) return;
+  const score = clamp(roundHalf(+val || 0), 0, +k.score || 0);
+  const sug = UI.scanSubjective[sid];
+  if (sug && Array.isArray(sug.items)) {
+    const it = sug.items.find((x) => +x.no === +no);
+    if (it) { it.score = score; it.uncertain = false; it.confidence = 1; }
+  }
+  if (e.scores && e.scores[sid]) {
+    e.scores[sid].items[k.no] = score;
+    recalcExamStudent(e, sid);
+    e.updatedAt = Date.now();
+    save();
+  }
+}
+async function gradeScanSubjective(sid, opts = {}) {
   const e = scanExam();
   const s = examStudent(e, sid);
   if (!e || !s) return;
@@ -4029,7 +4445,7 @@ async function gradeScanSubjective(sid) {
   if (!crops.length) { toast('这位同学没有主观题裁图'); return; }
   const keys = crops.map((c) => (e.key || []).find((k) => +k.no === +c.no)).filter(Boolean);
   UI.scanSubjective[sid] = { running: true, items: [], error: '' };
-  renderScan();
+  if (!opts.quiet) renderScan();
   try {
     const imgs = await Promise.all(crops.map((c) => new Promise((resolve, reject) => {
       const im = new Image();
@@ -4072,27 +4488,35 @@ async function gradeScanSubjective(sid) {
 ${keyText}
 
 只返回一个 JSON 对象，不要解释、不要 Markdown：
-{"items":[{"no":31,"blanks":["空1文字","空2文字"]},{"no":34,"score":6,"note":"一句话评语"}]}
+{"items":[{"no":31,"blanks":["空1文字","空2文字"]},{"no":34,"score":6,"confidence":0.92,"note":"公式正确，结果单位漏写扣1分"}]}
 要求：
-- 填空题只返回 "blanks" 数组，按空顺序填学生写的文字，由系统按标准答案判分；不要给 score。
+- 填空题（含按空作答的实验题）只返回 "blanks" 数组，按空顺序原样抄录学生写的文字（包括小数点后的0，如 10.0 不要改写成 10），由系统按标准答案严格判分；不要给 score。
 - blanks 数组的元素个数必须正好等于题目里写的“本题共 N 个空”；一个元素只放一个空，不要把同一小题的多个空合并成一个字符串。
-- 实验题/计算题按评分要点返回 "score"（0 到满分）和一句 "note"。
-- 所有题号都要出现；看不清的填空对应位置填空字符串，其他题 score 填 0，并在 note 里说明。`;
-    const r = await fetch(apiURL('/api/ai/grade'), {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt, images: [composite] })
-    });
-    const d = await r.json().catch(() => ({}));
+- 实验大题/计算题按评分要点返回 "score"（0 到满分）、"confidence"（0 到 1 之间的小数，表示你对本次评分的把握度，字迹模糊或边界情况请低于 0.8）和一句 "note"（写明扣分点）。
+- 所有题号都要出现；看不清的填空对应位置填空字符串，其他题 score 填 0、confidence 填 0.3，并在 note 里说明。`;
+    let r, d;
+    for (let attempt = 0; attempt < (opts.retryBusy ? 3 : 1); attempt++) {
+      r = await fetch(apiURL('/api/ai/grade'), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt, images: [composite] })
+      });
+      d = await r.json().catch(() => ({}));
+      if (r.status === 429 && attempt < 2) {
+        await new Promise((res) => setTimeout(res, 1200 * (attempt + 1)));
+        continue;
+      }
+      break;
+    }
     if (!r.ok) throw new Error(d.message || 'AI 评分失败');
     const items = parseSubjectiveReply(d.text, keys);
     UI.scanSubjective[sid] = { items, raw: d.text, error: '', running: false };
   } catch (err) {
     UI.scanSubjective[sid] = { items: [], error: err.message || 'AI 评分失败', running: false };
   }
-  renderScan();
+  if (!opts.quiet) renderScan();
 }
 
-function applyScanResults() {
+function applyScanResults(opts = {}) {
   const e = scanExam();
   if (!e) return;
   const byStudent = {};
@@ -4103,7 +4527,7 @@ function applyScanResults() {
     return hasChoice || (sug && (sug.items || []).length);
   });
   if (!sids.length) { toast('没有可写入的成绩：先识别选择题或先 AI 评分主观题'); return; }
-  if (typeof confirm === 'function' && !confirm('写入 ' + sids.length + ' 名学生的成绩？')) return;
+  if (!opts.silent && typeof confirm === 'function' && !confirm('写入 ' + sids.length + ' 名学生的成绩？')) return;
   const before = {};
   sids.forEach((sid) => {
     const rec = e.scores[sid] || (e.scores[sid] = { items: {}, answers: {}, total: 0, updatedAt: 0 });
@@ -4120,13 +4544,57 @@ function applyScanResults() {
       sug.items.forEach((it) => {
         const k = (e.key || []).find((x) => +x.no === +it.no);
         if (!k || k.type === 'choice') return;
+        if (k.type === 'fill' && Array.isArray(it.blanks)) {
+          rec.answers[k.no] = it.blanks.join('|');
+        }
         rec.items[k.no] = clamp(roundHalf(it.score), 0, +k.score || 0);
       });
     }
     recalcExamStudent(e, sid);
   });
+  // 自动归档少量匿名典型错答手写截图（每题最多 2 张、整场考试最多 16 张，不含学生姓名，供课堂讲评投屏直接展示）
+  const ws = (e.wrongSamples && typeof e.wrongSamples === 'object') ? e.wrongSamples : (e.wrongSamples = {});
+  let totalArchived = Object.values(ws).reduce((a, arr) => a + (Array.isArray(arr) ? arr.length : 0), 0);
+  if (totalArchived < 16) {
+    sids.forEach((sid) => {
+      if (totalArchived >= 16) return;
+      const rec = e.scores[sid];
+      if (!rec) return;
+      const sug = UI.scanSubjective[sid];
+      const crops = {};
+      (byStudent[sid] || []).forEach((r) => {
+        (r.subjective || []).forEach((sub) => {
+          if (sub && sub.no != null && typeof sub.image === 'string' && sub.image.startsWith('data:image/') && sub.image.length <= 140000) {
+            crops[+sub.no] = sub.image;
+          }
+        });
+      });
+      (e.key || []).forEach((k) => {
+        if (totalArchived >= 16 || k.type === 'choice') return;
+        const img = crops[+k.no];
+        if (!img) return;
+        const full = +k.score || 0;
+        const got = rec.items && rec.items[k.no] != null ? +rec.items[k.no] : 0;
+        if (got >= full) return;
+        const bucket = Array.isArray(ws[k.no]) ? ws[k.no] : (ws[k.no] = []);
+        if (bucket.length >= 2 || bucket.some((x) => x.img === img)) return;
+        const sugItem = sug && Array.isArray(sug.items) ? sug.items.find((x) => +x.no === +k.no) : null;
+        bucket.push({ img, got: r1(got), note: String((sugItem && sugItem.note) || '').trim().slice(0, 60) });
+        totalArchived++;
+      });
+    });
+  }
   e.updatedAt = Date.now();
   save();
+  const unmatched = (UI.scanRetake || []).length;
+  const msg = (opts.silent ? '已自动导入 ' : '已写入 ') + sids.length + ' 名学生的成绩' +
+    (unmatched ? '；' + unmatched + ' 张未匹配，可在本页核对' : '');
+  if (opts.stay) {
+    UI.scanProgress = '';
+    renderScan();
+    toastAction(msg, '去成绩表', () => { UI.page = 'exams'; UI.examId = e.id; render(); }, 8000);
+    return;
+  }
   const mobile = /[?&]scan=/.test(location.search);
   if (mobile) {
     UI.page = 'scan';
@@ -4137,13 +4605,13 @@ function applyScanResults() {
     UI.examId = e.id;
     render();
   }
-  toastAction('已写入 ' + sids.length + ' 名学生的选择题成绩', '撤销', () => {
+  toastAction(msg, '撤销', () => {
     sids.forEach((sid) => { if (before[sid]) e.scores[sid] = before[sid]; else delete e.scores[sid]; });
     recalcExam(e); e.updatedAt = Date.now(); save();
     if (UI.page === 'exams') renderExams();
     else if (UI.page === 'scan') renderScan();
     toast('已撤销这次导入');
-  }, 6000);
+  }, 8000);
 }
 
 function renderExams() {
@@ -4154,10 +4622,13 @@ function renderExams() {
   const avg = examAverage(e);
   const roster = examRoster(e);
   const className = examClassName(e);
-  let h = `<div class="main-scroll"><div class="page-head"><div><button class="btn btn-light btn-sm" data-act="exam-back">‹ 返回</button><h1 style="margin-top:10px">${esc(e.name)}</h1><div class="sub">${esc(className)} · ${esc(e.date)} · ${esc(e.subject)} · 满分 ${total} 分 · 已录 <b id="examEntered">${entered}</b>/${roster.length} 人 · 平均 <b id="examAvg">${avg}</b> 分</div></div><div class="grow"></div>
+  const origExam = e.retestOf ? examById(e.retestOf) : null;
+  let h = `<div class="main-scroll"><div class="page-head"><div><button class="btn btn-light btn-sm" data-act="exam-back">‹ 返回</button><h1 style="margin-top:10px">${esc(e.name)}${origExam ? `<span class="tag violet" style="margin-left:8px;vertical-align:middle">错题重考</span>` : ''}</h1><div class="sub">${esc(className)} · ${esc(e.date)} · ${esc(e.subject)} · 满分 ${total} 分 · 已录 <b id="examEntered">${entered}</b>/${roster.length} 人 · 平均 <b id="examAvg">${avg}</b> 分${origExam ? ` · 源自「${esc(origExam.name)}」` : ''}</div></div><div class="grow"></div>
     <button class="btn btn-light" data-act="exam-cards">打印答题卡</button>
     <button class="btn btn-light" data-act="scan-open" data-id="${e.id}">扫描阅卷</button>
-    <button class="btn btn-light" data-act="ai-open" data-id="${e.id}">AI 批改</button>
+    <button class="btn btn-light" data-act="exam-analysis" data-id="${e.id}">学情分析</button>
+    <button class="btn btn-dark" data-act="review-open" data-id="${e.id}">课堂讲评</button>
+    <button class="btn btn-light" data-act="retest-open" data-id="${origExam ? origExam.id : e.id}">${origExam ? '重考效果对比' : '错题重考'}</button>
     <button class="btn btn-light" data-act="exam-clone">同步到其他班</button>
     <button class="btn btn-light" data-act="exam-key">编辑答案卡</button>
     <button class="btn btn-light" data-act="exam-paste">从 Excel 粘贴成绩</button>
@@ -4206,18 +4677,907 @@ function renderExamList() {
   } else {
     h += `<div class="exam-cards">` + list.map((e) => {
       const entered = examEnteredCount(e);
+      const origExam = e.retestOf ? examById(e.retestOf) : null;
       return `<div class="exam-card">
         <div class="exam-card-main" data-act="exam-open" data-id="${e.id}">
-          <div class="exam-name">${esc(e.name)}${e.classId ? `<span class="exam-class-tag">${esc(examClassName(e))}</span>` : ''}</div>
+          <div class="exam-name">${esc(e.name)}${e.classId ? `<span class="exam-class-tag">${esc(examClassName(e))}</span>` : ''}${origExam ? `<span class="exam-retest-tag">重考</span>` : ''}</div>
           <div class="exam-meta">${esc(e.date)} · ${esc(e.subject)} · 满分 ${examFullScore(e)} 分</div>
           <div class="exam-meta">已录 ${entered}/${examRoster(e).length} 人 · 平均 ${examAverage(e)} 分</div>
         </div>
-        <div class="exam-card-acts"><button class="btn btn-light btn-sm" data-act="exam-open" data-id="${e.id}">打开</button><button class="btn btn-light btn-sm" data-act="exam-del" data-id="${e.id}">删除</button></div>
+        <div class="exam-card-acts"><button class="btn btn-light btn-sm" data-act="exam-open" data-id="${e.id}">打开</button><button class="btn btn-light btn-sm" data-act="review-open" data-id="${e.id}">课堂讲评</button><button class="btn btn-light btn-sm" data-act="exam-analysis" data-id="${e.id}">学情分析</button><button class="btn btn-light btn-sm" data-act="retest-open" data-id="${origExam ? origExam.id : e.id}">错题重考</button><button class="btn btn-light btn-sm" data-act="exam-del" data-id="${e.id}">删除</button></div>
       </div>`;
     }).join('') + `</div>`;
   }
   h += `</div>`;
   $('#main').innerHTML = h;
+}
+/* ---------- 学情分析（v0.22） ---------- */
+function analysisQuestionStats(e) {
+  const students = examRoster(e).filter((s) => studentHasExam(e, s.id));
+  const n = students.length;
+  const items = ((e && e.key) || []).map((k) => {
+    const full = +k.score || 0;
+    let lostCount = 0, sum = 0;
+    const lost = [];
+    students.forEach((s) => {
+      const r = examRecord(e, s.id) || {};
+      const raw = r.items ? r.items[k.no] : undefined;
+      const got = raw == null || raw === ''
+        ? (isAnswerType(k) ? autoScoreOf(k, (r.answers || {})[k.no]) : 0)
+        : clamp(+raw || 0, 0, full);
+      sum += got;
+      if (got < full) {
+        lostCount++;
+        lost.push({ s, got, answer: String((r.answers || {})[k.no] || '').trim() });
+      }
+    });
+    return { k, full, lost, lostCount, rate: n ? lostCount / n : 0, avgRate: n && full ? (sum / n) / full : 0 };
+  });
+  return { n, items };
+}
+function analysisSummary(e) {
+  const totals = examRoster(e).filter((s) => studentHasExam(e, s.id))
+    .map((s) => +((examRecord(e, s.id) || {}).total) || 0);
+  const full = examFullScore(e) || 0;
+  if (!totals.length) return { n: 0, avg: 0, max: 0, min: 0, pass: 0 };
+  return {
+    n: totals.length,
+    avg: r1(totals.reduce((a, v) => a + v, 0) / totals.length),
+    max: r1(Math.max.apply(null, totals)),
+    min: r1(Math.min.apply(null, totals)),
+    pass: full ? totals.filter((v) => v >= full * 0.6).length / totals.length : 0
+  };
+}
+function pctText(v) {
+  return (Math.round((v || 0) * 1000) / 10) + '%';
+}
+
+/* ---------- 一键课堂讲评投屏模式 ---------- */
+function openReview(examId) {
+  const e = examId ? examById(examId) : currentExam();
+  if (!e) { toast('请先选择一场考试'); return; }
+  UI.examId = e.id;
+  UI.page = 'review';
+  UI.reviewSort = 'rate';
+  UI.reviewFilter = 'all';
+  UI.reviewIdx = 0;
+  UI.reviewShowAns = false;
+  UI.reviewShowWho = false;
+  render();
+}
+function reviewFilteredItems(e) {
+  const { n, items } = analysisQuestionStats(e);
+  const filter = UI.reviewFilter || 'all';
+  let list = items.filter((x) => {
+    if (filter === 'hot') return x.rate >= 0.3;
+    if (filter === 'choice') return x.k.type === 'choice';
+    if (filter === 'fill') return x.k.type === 'fill';
+    if (filter === 'big') return x.k.type === 'experiment' || x.k.type === 'calc';
+    return true;
+  });
+  if (UI.reviewSort === 'no') {
+    list = list.slice().sort((a, b) => (+a.k.no) - (+b.k.no));
+  } else {
+    list = list.slice().sort((a, b) => b.rate - a.rate || (+a.k.no) - (+b.k.no));
+  }
+  return { n, allCount: items.length, list };
+}
+function reviewQuestionDetail(e, qStat) {
+  const k = qStat.k;
+  const students = examRoster(e).filter((s) => studentHasExam(e, s.id));
+  const n = students.length;
+  const full = +k.score || 0;
+  let scoreSum = 0;
+  students.forEach((s) => {
+    const r = examRecord(e, s.id) || {};
+    const raw = r.items ? r.items[k.no] : undefined;
+    const got = raw == null || raw === ''
+      ? (isAnswerType(k) ? autoScoreOf(k, (r.answers || {})[k.no]) : 0)
+      : clamp(+raw || 0, 0, full);
+    scoreSum += got;
+  });
+  const avgScore = n ? r1(scoreSum / n) : 0;
+
+  let choiceDist = null;
+  if (k.type === 'choice') {
+    const counts = { A: 0, B: 0, C: 0, D: 0, OTHER: 0 };
+    const correctSet = new Set(String(k.answer || '').toUpperCase().replace(/[^A-F]/g, '').split(''));
+    students.forEach((s) => {
+      const r = examRecord(e, s.id) || {};
+      const a = String((r.answers || {})[k.no] || '').trim().toUpperCase();
+      if (a && counts[a] !== undefined) counts[a]++;
+      else if (a && /^[A-F]+$/.test(a)) {
+        counts[a] = (counts[a] || 0) + 1;
+      } else {
+        counts.OTHER++;
+      }
+    });
+    const keys = ['A', 'B', 'C', 'D'];
+    Object.keys(counts).forEach((opt) => {
+      if (!keys.includes(opt) && opt !== 'OTHER' && counts[opt] > 0) keys.push(opt);
+    });
+    if (counts.OTHER > 0) keys.push('OTHER');
+    choiceDist = keys.map((opt) => ({
+      opt,
+      label: opt === 'OTHER' ? '未涂/其他' : opt,
+      count: counts[opt] || 0,
+      pct: n ? (counts[opt] || 0) / n : 0,
+      isCorrect: opt !== 'OTHER' && (opt === String(k.answer || '').trim().toUpperCase() || (correctSet.size === 1 && correctSet.has(opt)))
+    }));
+  }
+
+  let fillWrongClusters = null;
+  if (k.type === 'fill') {
+    const map = new Map();
+    qStat.lost.forEach((item) => {
+      const ans = String(item.answer || '').trim();
+      const label = ans || '（未填）';
+      map.set(label, (map.get(label) || 0) + 1);
+    });
+    fillWrongClusters = Array.from(map.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 8)
+      .map(([text, count]) => ({ text, count }));
+  }
+
+  let bigTiers = null;
+  if (k.type === 'experiment' || k.type === 'calc') {
+    let fullCnt = 0, partCnt = 0, zeroCnt = 0;
+    students.forEach((s) => {
+      const r = examRecord(e, s.id) || {};
+      const raw = r.items ? r.items[k.no] : undefined;
+      const got = raw == null || raw === '' ? 0 : clamp(+raw || 0, 0, full);
+      if (got >= full && full > 0) fullCnt++;
+      else if (got > 0) partCnt++;
+      else zeroCnt++;
+    });
+    bigTiers = [
+      { label: '满分', count: fullCnt, pct: n ? fullCnt / n : 0, tone: 'ok' },
+      { label: '部分得分', count: partCnt, pct: n ? partCnt / n : 0, tone: 'mid' },
+      { label: '0 分 / 未答', count: zeroCnt, pct: n ? zeroCnt / n : 0, tone: 'bad' }
+    ];
+  }
+
+  const samples = [];
+  const saved = (e.wrongSamples && Array.isArray(e.wrongSamples[k.no])) ? e.wrongSamples[k.no] : [];
+  saved.forEach((x, idx) => samples.push({ img: x.img, got: x.got, note: x.note, savedIdx: idx }));
+  if (UI.scanExamId === e.id && Array.isArray(UI.scanResults) && samples.length < 3) {
+    UI.scanResults.forEach((r) => {
+      if (samples.length >= 3 || !r.sid) return;
+      const rec = examRecord(e, r.sid);
+      const got = rec && rec.items && rec.items[k.no] != null ? +rec.items[k.no] : null;
+      if (got != null && got >= full) return;
+      const sub = (r.subjective || []).find((x) => +x.no === +k.no && x.image);
+      if (sub && !samples.some((s) => s.img === sub.image)) {
+        samples.push({ img: sub.image, got, note: '', savedIdx: -1 });
+      }
+    });
+  }
+
+  return { avgScore, choiceDist, fillWrongClusters, bigTiers, samples };
+}
+function renderReview() {
+  const e = currentExam();
+  if (!e) { UI.page = 'exams'; renderExamList(); return; }
+  const { n, allCount, list } = reviewFilteredItems(e);
+  if (UI.reviewIdx >= list.length) UI.reviewIdx = Math.max(0, list.length - 1);
+  if (UI.reviewIdx < 0) UI.reviewIdx = 0;
+  const cur = list[UI.reviewIdx] || null;
+  const isFs = !!document.fullscreenElement;
+
+  let h = `<div class="rv-wrap">
+    <header class="rv-top">
+      <button class="btn btn-light btn-sm" data-act="review-back">‹ 退出讲评</button>
+      <div class="rv-title"><b>${esc(e.name)}</b><span>${esc(examClassName(e))} · 参评 ${n} 人 · 共 ${allCount} 题</span></div>
+      <div class="grow"></div>
+      <button class="btn ${UI.reviewShowAns ? 'btn-dark' : 'btn-light'} btn-sm" data-act="review-toggle-ans">${UI.reviewShowAns ? '隐藏答案' : '显示答案'} (空格)</button>
+      <button class="btn ${UI.reviewShowWho ? 'btn-dark' : 'btn-light'} btn-sm" data-act="review-toggle-who">${UI.reviewShowWho ? '隐藏名单' : '错题名单'}</button>
+      <button class="btn btn-light btn-sm" data-act="review-fs">${isFs ? '退出全屏' : '全屏投屏'}</button>
+    </header>`;
+
+  if (!allCount || !n) {
+    h += `<div class="rv-empty"><div class="empty-state"><b>暂时无法开始课堂讲评</b>${!allCount ? '请先编辑答案卡。' : '请先录入或扫描导入学生成绩后再进入课堂讲评。'}<div style="margin-top:12px"><button class="btn btn-dark btn-sm" data-act="review-back">返回成绩页</button></div></div></div></div>`;
+    $('#main').innerHTML = h;
+    return;
+  }
+
+  const filterChips = [
+    ['all', '全部'],
+    ['hot', '高频错题'],
+    ['choice', '选择'],
+    ['fill', '填空/实验'],
+    ['big', '作图/计算']
+  ];
+  h += `<div class="rv-body">
+    <aside class="rv-rail">
+      <div class="rv-rail-ctl">
+        <div class="seg" style="width:100%">
+          <button style="flex:1;justify-content:center" class="${UI.reviewSort === 'rate' ? 'on' : ''}" data-act="review-sort" data-key="rate">按错率</button>
+          <button style="flex:1;justify-content:center" class="${UI.reviewSort === 'no' ? 'on' : ''}" data-act="review-sort" data-key="no">按题号</button>
+        </div>
+        <div class="rv-filters">${filterChips.map(([fk, fl]) => `<button class="rv-fchip${(UI.reviewFilter || 'all') === fk ? ' on' : ''}" data-act="review-filter" data-key="${fk}">${fl}</button>`).join('')}</div>
+      </div>
+      <div class="rv-list">${list.length ? list.map((x, idx) => {
+        const dot = x.rate >= 0.5 ? 'red' : x.rate >= 0.3 ? 'amber' : 'green';
+        const qLabel = x.k.drawImage ? '作图' : qTypeDef(x.k.type).short;
+        return `<button class="rv-item${idx === UI.reviewIdx ? ' on' : ''}" data-act="review-pick" data-idx="${idx}">
+          <span class="rv-dot ${dot}"></span>
+          <b class="rv-ino">第 ${x.k.no} 题</b>
+          <span class="rv-itype">${qLabel}</span>
+          <span class="rv-irate ${dot}">错 ${pctText(x.rate)}</span>
+        </button>`;
+      }).join('') : `<div class="muted" style="padding:18px 10px;text-align:center;font-size:12px">当前筛选下没有题目</div>`}</div>
+    </aside>
+    <section class="rv-stage">`;
+
+  if (!cur) {
+    h += `<div class="empty-state" style="margin:auto"><b>没有符合条件的题目</b>可以切换到「全部」查看所有题目。</div>`;
+  } else {
+    const k = cur.k;
+    const det = reviewQuestionDetail(e, cur);
+    const rateTone = cur.rate >= 0.5 ? 'red' : cur.rate >= 0.3 ? 'amber' : 'green';
+    const typeText = k.drawImage ? '作图题' : qTypeDef(k.type).label;
+
+    h += `<div class="rv-stage-scroll">
+      <div class="rv-qhead">
+        <span class="rv-qno">第 ${k.no} 题</span>
+        <span class="tag">${esc(typeText)} · ${k.score} 分</span>
+        ${k.kp ? `<span class="tag violet">${esc(k.kp)}</span>` : ''}
+        <div class="grow"></div>
+        <div class="rv-kpis">
+          <span class="rv-kpi ${rateTone}">失分率 <b>${pctText(cur.rate)}</b></span>
+          <span class="rv-kpi">错 <b>${cur.lostCount}</b>/${n} 人</span>
+          <span class="rv-kpi">均分 <b>${det.avgScore}</b>/${cur.full}</span>
+        </div>
+      </div>
+
+      <div class="rv-card rv-stem-card">
+        <div class="rv-card-label">题目内容</div>
+        ${k.stem ? `<div class="rv-stem-text">${esc(k.stem)}</div>` : `<div class="rv-stem-empty">未导入原题干（可结合纸质试卷第 ${k.no} 题讲评；导入智学网 Word/ZIP 试卷会自动带上原题干）</div>`}
+        ${k.drawImage ? `<div class="rv-draw-box"><img src="${k.drawImage}" alt="原题作图底图"></div>` : ''}
+      </div>`;
+
+    if (det.choiceDist) {
+      h += `<div class="rv-card">
+        <div class="rv-card-label">全班选项分布（${n} 人）</div>
+        <div class="rv-bars">${det.choiceDist.map((b) => {
+          const hit = UI.reviewShowAns && b.isCorrect;
+          const pctW = Math.max(b.count ? 4 : 0, Math.round(b.pct * 100));
+          return `<div class="rv-bar-row${hit ? ' correct' : ''}">
+            <div class="rv-bar-opt">${esc(b.label)}</div>
+            <div class="rv-bar-track"><div class="rv-bar-fill" style="width:${pctW}%"></div></div>
+            <div class="rv-bar-val"><b>${b.count}</b> 人 <span>(${pctText(b.pct)})</span>${hit ? ' <em class="rv-ok-badge">✓ 答案</em>' : ''}</div>
+          </div>`;
+        }).join('')}</div>
+      </div>`;
+    } else if (det.fillWrongClusters) {
+      h += `<div class="rv-card">
+        <div class="rv-card-label">全班常见错答统计（匿名）</div>
+        ${det.fillWrongClusters.length ? `<div class="rv-chips">${det.fillWrongClusters.map((c) => `<div class="rv-wchip"><span>${esc(c.text)}</span><b>${c.count} 人</b></div>`).join('')}</div>`
+          : `<div class="muted" style="font-size:14px">全班本题全对，没有错答记录。</div>`}
+      </div>`;
+    } else if (det.bigTiers) {
+      h += `<div class="rv-card">
+        <div class="rv-card-label">全班得分分布（${n} 人）</div>
+        <div class="rv-tiers">${det.bigTiers.map((t) => `<div class="rv-tier ${t.tone}">
+          <div class="rv-tier-top"><span>${t.label}</span><b>${t.count} 人 (${pctText(t.pct)})</b></div>
+          <div class="rv-bar-track"><div class="rv-bar-fill" style="width:${Math.max(t.count ? 4 : 0, Math.round(t.pct * 100))}%"></div></div>
+        </div>`).join('')}</div>
+      </div>`;
+    }
+
+    if (k.type !== 'choice') {
+      h += `<div class="rv-card">
+        <div class="rv-card-head">
+          <div class="rv-card-label" style="margin:0">匿名典型错答手写图（点击放大讲解）</div>
+          <input type="file" id="rvSampleFile" accept="image/*" style="display:none">
+          <button class="btn btn-light btn-sm" data-act="review-sample-add" data-no="${k.no}">+ 贴错答图</button>
+        </div>
+        ${det.samples.length ? `<div class="rv-samples">${det.samples.map((sp, i) => `<div class="rv-sample">
+          <img src="${sp.img}" alt="匿名错答样本 ${i + 1}" data-act="review-sample-zoom" data-src="${esc(sp.img)}">
+          <div class="rv-sample-foot">
+            <span>匿名样本 ${i + 1}${sp.got != null ? ` · 得 ${sp.got}/${cur.full} 分` : ''}${sp.note ? ` · ${esc(sp.note)}` : ''}</span>
+            ${sp.savedIdx >= 0 ? `<button class="btn btn-light btn-sm" data-act="review-sample-del" data-no="${k.no}" data-idx="${sp.savedIdx}">移除</button>` : ''}
+          </div>
+        </div>`).join('')}</div>`
+          : `<div class="muted" style="font-size:13px;margin-top:8px">扫描阅卷写入成绩时会自动收藏本题典型错答手写图；也可以点右上角「+ 贴错答图」临时上传手机拍的学生卷面。</div>`}
+      </div>`;
+    }
+
+    const ansDisplay = k.type === 'fill'
+      ? fillBlankAnswers(k).map((a, i) => `(${i + 1}) ${a || '—'}`).join('　　')
+      : (k.answer || '未设置标准答案');
+    h += `<div class="rv-card rv-ans-card${UI.reviewShowAns ? ' open' : ''}">
+      ${UI.reviewShowAns
+        ? `<div class="rv-card-label">标准答案 / 评分要点</div><div class="rv-ans-text">${esc(ansDisplay)}</div>`
+        : `<button class="rv-reveal-btn" data-act="review-toggle-ans">点击揭晓标准答案（或按空格键）</button>`}
+    </div>`;
+
+    if (UI.reviewShowWho) {
+      h += `<div class="rv-card rv-who-card">
+        <div class="rv-card-label">本题失分名单（共 ${cur.lostCount} 人 · 仅老师查看）</div>
+        ${cur.lost.length ? `<div class="rv-who-list">${cur.lost.map((x) => `<span class="rv-who-chip"><b>${esc(x.s.name)}</b><i>${x.answer ? esc(x.answer) : (x.got + '/' + cur.full + '分')}</i></span>`).join('')}</div>`
+          : `<div class="muted" style="font-size:13px">全班本题无人失分</div>`}
+      </div>`;
+    }
+
+    h += `</div>
+      <footer class="rv-foot">
+        <button class="btn btn-light" data-act="review-prev" ${UI.reviewIdx <= 0 ? 'disabled' : ''}>← 上一题</button>
+        <span class="rv-pager">第 <b>${UI.reviewIdx + 1}</b> / ${list.length} 题 · 快捷键：← → 切题 · 空格 显隐答案</span>
+        <button class="btn btn-dark" data-act="review-next" ${UI.reviewIdx >= list.length - 1 ? 'disabled' : ''}>下一题 →</button>
+      </footer>`;
+  }
+
+  h += `</section></div></div>`;
+  $('#main').innerHTML = h;
+  const sf = $('#rvSampleFile');
+  if (sf) sf.addEventListener('change', async () => {
+    const f = sf.files && sf.files[0];
+    sf.value = '';
+    if (!f || !cur) return;
+    try {
+      const img = await compressDrawImageFile(f);
+      const ws = (e.wrongSamples && typeof e.wrongSamples === 'object') ? e.wrongSamples : (e.wrongSamples = {});
+      const arr = Array.isArray(ws[cur.k.no]) ? ws[cur.k.no] : (ws[cur.k.no] = []);
+      if (arr.length >= 3) arr.shift();
+      arr.push({ img, got: null, note: '手动贴入' });
+      e.updatedAt = Date.now();
+      save();
+      renderReview();
+      toast('已添加匿名错答图');
+    } catch (err) {
+      toast(err.message || '图片处理失败');
+    }
+  });
+}
+function renderAnalysis() {
+  const e = currentExam();
+  if (!e) { UI.page = 'exams'; renderExamList(); return; }
+  const { n, items } = analysisQuestionStats(e);
+  const sum = analysisSummary(e);
+  const rosterN = examRoster(e).length;
+
+  // 标红：失分率最高的 3 道（并列一起标）；标黄：接下来 3 道
+  const ranked = items.filter((x) => x.rate > 0)
+    .slice().sort((a, b) => b.rate - a.rate || (+a.k.no) - (+b.k.no));
+  const redCut = ranked.length ? ranked[Math.min(2, ranked.length - 1)].rate : null;
+  const amberCut = ranked.length ? ranked[Math.min(5, ranked.length - 1)].rate : null;
+  const levelOf = (x) => {
+    if (!ranked.length || x.rate <= 0) return '';
+    if (x.rate >= redCut) return 'red';
+    if (x.rate >= amberCut) return 'amber';
+    return '';
+  };
+
+  const view = UI.analysisSort === 'no'
+    ? items.slice().sort((a, b) => (+a.k.no) - (+b.k.no))
+    : items.slice().sort((a, b) => b.rate - a.rate || (+a.k.no) - (+b.k.no));
+
+  let h = `<div class="main-scroll"><div class="page-head"><div><button class="btn btn-light btn-sm" data-act="analysis-back">‹ 返回</button>
+    <h1 style="margin-top:10px">学情分析</h1>
+    <div class="sub">${esc(e.name)} · ${esc(examClassName(e))} · ${esc(e.date)} · 满分 ${examFullScore(e)} 分</div></div>
+    <div class="grow"></div>
+    <button class="btn btn-dark btn-sm" data-act="review-open" data-id="${e.id}">课堂讲评投屏</button>
+    <button class="btn btn-light btn-sm" data-act="retest-open" data-id="${e.id}">生成错题重考</button>
+    <div class="seg"><button class="${UI.analysisSort === 'rate' ? 'on' : ''}" data-act="analysis-sort" data-key="rate">按失分率</button><button class="${UI.analysisSort === 'no' ? 'on' : ''}" data-act="analysis-sort" data-key="no">按题号</button></div></div>`;
+
+  if (!items.length) {
+    h += `<div class="empty-state"><b>还没有答案卡</b>先到考试页编辑答案卡，录入成绩后再看学情分析。<div style="margin-top:12px"><button class="btn btn-dark btn-sm" data-act="analysis-back">返回成绩</button></div></div></div>`;
+    $('#main').innerHTML = h; return;
+  }
+  if (!n) {
+    h += `<div class="empty-state"><b>还没有成绩</b>先在成绩表里录入，或用扫描阅卷 / AI 批改 / Excel 导入成绩。<div style="margin-top:12px"><button class="btn btn-dark btn-sm" data-act="analysis-back">返回成绩</button></div></div></div>`;
+    $('#main').innerHTML = h; return;
+  }
+
+  h += `<div class="analysis-sum">
+    <div class="tile"><b>${n}</b><span>参考人数</span></div>
+    <div class="tile"><b>${sum.avg}</b><span>平均分</span></div>
+    <div class="tile"><b>${sum.max}</b><span>最高分</span></div>
+    <div class="tile"><b>${sum.min}</b><span>最低分</span></div>
+    <div class="tile"><b>${pctText(sum.pass)}</b><span>及格率</span></div>
+  </div>`;
+  h += `<div class="panel"><div class="panel-title">逐题失分</div>
+    <div class="panel-sub">红色是失分率最高的 3 道题（并列一起标），黄色是接下来的 3 道；点一行看失分学生。主观题未得满分即计为失分。</div>
+    ${rosterN > n ? `<div class="hw-hint" style="margin-bottom:8px">另有 ${rosterN - n} 人还没录成绩，不参与统计。</div>` : ''}
+    <div class="analysis-wrap"><table class="analysis-table"><thead><tr><th>题号</th><th>题型</th><th>满分</th><th>失分人数</th><th>失分率</th><th>平均得分率</th><th>提示</th><th></th></tr></thead><tbody>`;
+  view.forEach((x) => {
+    const lv = levelOf(x);
+    const open = UI.analysisOpen === +x.k.no;
+    const tag = lv === 'red' ? '<span class="tag red">建议讲解</span>' : lv === 'amber' ? '<span class="tag amber">关注</span>' : '';
+    h += `<tr class="q-row ${lv}" data-act="analysis-toggle" data-no="${x.k.no}">
+      <td><b>${esc(x.k.no)}</b></td>
+      <td>${esc(qTypeDef(x.k.type).short)}</td>
+      <td>${x.full}</td>
+      <td>${x.lostCount}/${n}</td>
+      <td><span class="q-rate ${lv === 'red' ? 'hot' : lv === 'amber' ? 'warm' : ''}">${pctText(x.rate)}</span></td>
+      <td>${pctText(x.avgRate)}</td>
+      <td>${tag}</td>
+      <td class="muted" style="font-size:11.5px">${open ? '收起' : '查看'}</td>
+    </tr>`;
+    if (open) {
+      const choice = x.k.type === 'choice';
+      h += `<tr class="analysis-detail"><td colspan="8">` + (x.lost.length
+        ? `<div class="lost-list">${x.lost.map((it) => `<span class="lost-item"><b>${esc(it.s.name)}</b><span class="muted">${esc(rollNoOf(it.s) || '')}</span>${choice
+          ? `<span class="ans">${esc(it.answer || '未答')}</span><span class="muted">标准 ${esc(String(x.k.answer || ''))}</span>`
+          : `<span class="ans">${it.got}/${x.full} 分</span>`}</span>`).join('')}</div>`
+        : '<div class="hint">这道题没有学生失分。</div>') + `</td></tr>`;
+    }
+  });
+  h += `</tbody></table></div></div></div>`;
+  $('#main').innerHTML = h;
+}
+/* ---------- 错题重考（根据考试失分情况出重考卷 / 建重考场次 / 一人一卷 / 过关对比） ---------- */
+const RETEST_STRATEGIES = [
+  {
+    k: 'data', label: '改数据重出题', desc: '保留原题结构与公式，替换数值/单位/选项顺序，防死记答案',
+    rule: '严格保留每道原题的物理/学科情景、设问结构和解题思路，仅更换题目中的已知数值、比例、单位或选择题干扰项顺序，并确保新数据计算结果整洁合理。'
+  },
+  {
+    k: 'similar', label: '同类型变式题', desc: '保留核心考点与易错陷阱，更换生活情境或设问角度',
+    rule: '保留每道原题的核心考点、题型和易错陷阱，更换全新的生活/实验情境或设问角度，考查学生是否真正理解并能举一反三。'
+  },
+  {
+    k: 'orig', label: '原题重做', desc: '原卷原题复现，检验学生订正后是否真正掌握',
+    rule: '以原题复现为主，对照原题号整理重考卷与规范解析，重点标注学生原考的高频错因和订正要点。'
+  },
+  {
+    k: 'step', label: '拆步降难引导', desc: '把高失分难题拆成 2–3 个阶梯小问，先搭台阶再求解',
+    rule: '针对高失分的计算/实验/综合题，将每道题拆解为 2–3 个由浅入深的阶梯小问（先问公式/原理，再做中间量计算，最后求目标量），帮助中后段学生跨过卡点。'
+  },
+  {
+    k: 'hard', label: '进阶拓展拔高', desc: '在原考点基础上增加综合条件或反向设问，强化拔高',
+    rule: '在原考点基础上适度提高综合度，采用条件反转、多过程综合或开放探究设问，适合在订正基础题后做进阶检测。'
+  },
+  {
+    k: 'mix', label: '混合梯度卷', desc: '自动按失分率分层：高失分改数据保底，中失分出同类型变式',
+    rule: '按失分率自动分层命题：失分率 ≥60% 的题目采用「改数据重出题」帮学生稳住基础；失分率 30%–60% 的题目采用「同类型变式题」强化迁移；其余题目采用「进阶拓展」拔高。'
+  }
+];
+function retestStrategyDef(k) {
+  return RETEST_STRATEGIES.find((x) => x.k === k) || RETEST_STRATEGIES[0];
+}
+function retestExam() {
+  return examById(UI.retestExamId || UI.examId) || currentExam();
+}
+function retestDefaultNos(e) {
+  const { items } = analysisQuestionStats(e);
+  let pick = items.filter((x) => x.rate >= 0.3).map((x) => +x.k.no);
+  if (!pick.length) pick = items.filter((x) => x.lostCount > 0).sort((a, b) => b.rate - a.rate || (+a.k.no) - (+b.k.no)).slice(0, 5).map((x) => +x.k.no);
+  return pick;
+}
+function retestStudentWrongs(e) {
+  const students = examRoster(e).filter((s) => studentHasExam(e, s.id));
+  const key = (e && e.key) || [];
+  return students.map((s) => {
+    const r = examRecord(e, s.id) || {};
+    const wrongs = [];
+    key.forEach((k) => {
+      const full = +k.score || 0;
+      const raw = r.items ? r.items[k.no] : undefined;
+      const got = raw == null || raw === ''
+        ? (isAnswerType(k) ? autoScoreOf(k, (r.answers || {})[k.no]) : 0)
+        : clamp(+raw || 0, 0, full);
+      if (got < full) {
+        wrongs.push({
+          k, got, full,
+          answer: String((r.answers || {})[k.no] || '').trim()
+        });
+      }
+    });
+    return { s, total: r.total || 0, wrongs };
+  }).sort((a, b) => b.wrongs.length - a.wrongs.length || (+a.s.rollNo || 999) - (+b.s.rollNo || 999));
+}
+function openRetest(examId) {
+  const e = examById(examId) || currentExam();
+  if (!e) { toast('请先选择一场考试'); return; }
+  UI.examId = e.id;
+  UI.retestExamId = e.id;
+  UI.retestMode = 'class';
+  UI.retestNos = retestDefaultNos(e);
+  UI.retestSids = retestStudentWrongs(e).filter((x) => x.wrongs.length > 0).map((x) => x.s.id);
+  UI.retestSearch = '';
+  UI.retestAiText = '';
+  UI.retestAiError = '';
+  UI.retestAiRunning = false;
+  UI.page = 'retest';
+  render();
+}
+function retestSelectedNos(e) {
+  const valid = new Set(((e && e.key) || []).map((k) => +k.no));
+  if (!Array.isArray(UI.retestNos)) UI.retestNos = retestDefaultNos(e);
+  return UI.retestNos.filter((n) => valid.has(+n)).sort((a, b) => a - b);
+}
+function retestRelatedExams(e) {
+  return (S.exams || []).filter((x) => x && x.retestOf === e.id)
+    .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || (+b.createdAt || 0) - (+a.createdAt || 0));
+}
+function retestCompareRows(origExam, rtExam) {
+  const origStats = new Map(analysisQuestionStats(origExam).items.map((x) => [+x.k.no, x]));
+  const rtStats = analysisQuestionStats(rtExam);
+  return rtStats.items.map((x) => {
+    const srcNo = +x.k.sourceNo || +x.k.no;
+    const orig = origStats.get(srcNo);
+    const origRate = orig ? orig.rate : null;
+    const diff = origRate != null && rtStats.n > 0 ? origRate - x.rate : null;
+    return { no: x.k.no, srcNo, type: qTypeDef(x.k.type).short, kp: x.k.kp || '', origRate, rtRate: x.rate, rtN: rtStats.n, diff };
+  });
+}
+function createRetestExam(e) {
+  if (RO) { toast('投屏只读模式：请在办公电脑上操作'); return; }
+  const nos = retestSelectedNos(e);
+  if (!nos.length) { toast('请至少勾选 1 道错题'); return; }
+  const picked = nos.map((no) => (e.key || []).find((k) => +k.no === +no)).filter(Boolean);
+  const newKey = picked.map((k, i) => {
+    const item = JSON.parse(JSON.stringify(k));
+    item.sourceNo = +k.no;
+    item.no = i + 1;
+    return item;
+  });
+  const baseName = `${e.name} · 错题重考`.slice(0, 40);
+  const existingCount = retestRelatedExams(e).length;
+  const name = existingCount ? `${e.name} · 错题重考${existingCount + 1}`.slice(0, 40) : baseName;
+  const rt = {
+    id: uid('ex'),
+    name,
+    date: dstr(),
+    subject: e.subject || S.settings.subject || '物理',
+    classId: e.classId || '',
+    groupId: '',
+    retestOf: e.id,
+    retestStrategy: retestStrategyDef(UI.retestStrategy).k,
+    choiceScore: e.choiceScore || 2,
+    key: newKey,
+    scores: {},
+    createdAt: Date.now(),
+    updatedAt: Date.now()
+  };
+  S.exams.push(rt);
+  UI.examId = rt.id;
+  UI.page = 'exams';
+  save();
+  render();
+  toast(`已创建「${name}」（共 ${newKey.length} 题），可直接打印答题卡或导入重考成绩`);
+}
+function retestAiPromptFor(e) {
+  const nos = retestSelectedNos(e);
+  const { n, items } = analysisQuestionStats(e);
+  const chosen = items.filter((x) => nos.includes(+x.k.no));
+  const strat = retestStrategyDef(UI.retestStrategy);
+  const mul = clamp(+UI.retestCountMul || 1, 1, 3);
+  const extra = String(UI.retestNote || '').trim();
+  const lines = chosen.map((x, idx) => {
+    const wrongAns = x.k.type === 'choice'
+      ? (() => {
+        const cnt = {};
+        x.lost.forEach((it) => { const a = it.answer || '未答'; cnt[a] = (cnt[a] || 0) + 1; });
+        return Object.entries(cnt).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([a, c]) => `${a}(${c}人)`).join('、');
+      })()
+      : '';
+    const stemLine = x.k.stem ? `\n   原题干：${x.k.stem}` : '';
+    return `${idx + 1}. 原第 ${x.k.no} 题｜${qTypeDef(x.k.type).short}（${x.full} 分）｜失分率 ${pctText(x.rate)}（${x.lostCount}/${n} 人）｜标准答案：${x.k.answer || '未填'}${x.k.kp ? '｜知识点：' + x.k.kp : ''}${wrongAns ? '｜常见错选：' + wrongAns : ''}${stemLine}`;
+  });
+  return `你是一位经验丰富的中学${e.subject || S.settings.subject || ''}老师。以下是「${e.name}」（${examClassName(e)}）的高频错题统计，请你按照指定的【出题方式】命制一套针对性的【错题重考卷】：
+
+【出题方式】${strat.label}
+- 具体要求：${strat.rule}
+- 题量设置：每道原错题命制 ${mul} 道重考题（共 ${chosen.length * mul} 题，单轮原分值合计 ${r1(chosen.reduce((a, x) => a + x.full, 0))} 分）。${extra ? `\n- 老师补充要求：${extra}` : ''}
+
+【原考高频错题清单】
+${lines.join('\n')}
+
+【输出格式要求】
+1. 题型与分值对应上面每道错题，每道新题开头标注「对应原第 X 题 · ${strat.label}」及考查知识点。
+2. 如有计算数据请尽量凑整、符合中学真实教学场景，避免出现繁杂无理数。
+3. 试卷末尾附上完整的【参考答案、新题标准答案速查表与简明易错点解析】，方便直接打印用于重考。`;
+}
+async function copyRetestAiPrompt(e) {
+  const nos = retestSelectedNos(e);
+  if (!nos.length) { toast('请至少勾选 1 道错题'); return; }
+  const text = retestAiPromptFor(e);
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; } catch (err) { }
+  if (!ok) {
+    const ta = document.createElement('textarea');
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    try { ok = document.execCommand('copy'); } catch (err) { }
+    ta.remove();
+  }
+  toast(ok ? '已复制 AI 变式出题提示词，可直接粘贴给 AI 生成重考卷' : '复制失败，请手动复制');
+}
+function runRetestAi(e) {
+  const nos = retestSelectedNos(e);
+  if (!nos.length) { toast('请至少勾选 1 道错题'); return; }
+  if (!AI_CFG.configured) { toast('请先在「设置 → AI 接口」配置，或点「复制 AI 变式提示词」'); return; }
+  if (UI.retestAiRunning) return;
+  UI.retestAiRunning = true; UI.retestAiError = '';
+  renderRetest();
+  fetch(apiURL('/api/ai/text'), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt: retestAiPromptFor(e) })
+  }).then(async (r) => {
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.message || '生成失败');
+    UI.retestAiText = String(d.text || '').trim();
+    UI.retestAiError = '';
+  }).catch((err) => {
+    UI.retestAiError = err.message || '生成失败';
+  }).finally(() => {
+    UI.retestAiRunning = false;
+    renderRetest();
+  });
+}
+function printRetestClassPaper(e) {
+  const nos = retestSelectedNos(e);
+  if (!nos.length) { toast('请至少勾选 1 道错题'); return; }
+  const { n, items } = analysisQuestionStats(e);
+  const chosen = items.filter((x) => nos.includes(+x.k.no));
+  const full = r1(chosen.reduce((a, x) => a + x.full, 0));
+  const strat = retestStrategyDef(UI.retestStrategy);
+  const w = window.open('', '_blank');
+  if (!w) { toast('浏览器拦截了打印窗口'); return; }
+  const qRows = chosen.map((x, i) => {
+    const space = x.k.type === 'choice' ? '44px' : x.k.type === 'fill' ? '56px' : '116px';
+    return `<div class="q-box">
+      <div class="q-head"><b>第 ${i + 1} 题</b><span class="badge">对应原卷第 ${x.k.no} 题</span><span class="badge">${esc(strat.label)}</span><span class="badge">${esc(qTypeDef(x.k.type).short)} · ${x.full} 分</span><span class="rate">原失分率 ${pctText(x.rate)}（${x.lostCount}/${n} 人）</span></div>
+      ${x.k.kp ? `<div class="q-kp">考点 / 题干备注：${esc(x.k.kp)}</div>` : ''}
+      <div class="q-ans" style="min-height:${space}">作答区：</div>
+    </div>`;
+  }).join('');
+  const ansRows = chosen.map((x, i) => `<tr><td>${i + 1}</td><td>原第 ${x.k.no} 题</td><td>${esc(qTypeDef(x.k.type).short)}</td><td>${x.full}</td><td>${esc(x.k.answer || '—')}</td><td>${esc(x.k.kp || '—')}</td></tr>`).join('');
+  w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${esc(e.name)} · 错题重考卷</title><style>
+    body{font-family:"PingFang SC","Microsoft YaHei",sans-serif;padding:28px;color:#171717;line-height:1.6}
+    h1{font-size:20px;text-align:center;margin:0 0 6px}.sub{text-align:center;color:#666;font-size:12px;margin-bottom:16px}
+    .info{display:flex;justify-content:center;gap:28px;font-size:13px;padding:10px 0;border-top:1px solid #ddd;border-bottom:1px solid #ddd;margin-bottom:18px}
+    .q-box{border:1px solid #dcdcd8;border-radius:8px;padding:10px 14px;margin-bottom:12px;page-break-inside:avoid}
+    .q-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13.5px}
+    .badge{font-size:11px;background:#f2f2ef;padding:2px 7px;border-radius:4px;color:#444}
+    .rate{margin-left:auto;font-size:11px;color:#b03228}
+    .q-kp{font-size:12.5px;color:#333;margin-top:6px;background:#fafaf8;padding:5px 8px;border-radius:5px}
+    .q-ans{margin-top:8px;border-top:1px dashed #d8d8d4;padding-top:6px;font-size:11.5px;color:#888}
+    .page-break{page-break-before:always}
+    table{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:10px}th,td{border:1px solid #ddd;padding:6px 8px;text-align:left}th{background:#f6f6f4}
+    @media print{body{padding:0}}</style></head><body>
+    <h1>${esc(e.name)} · 错题重考卷（${esc(strat.label)}）</h1>
+    <div class="sub">${esc(examClassName(e))} · ${esc(e.subject)} · 共 ${chosen.length} 题 · 满分 ${full} 分 · ${dstr()}</div>
+    <div class="info"><span>姓名：______________</span><span>学号：________</span><span>得分：________ / ${full}</span></div>
+    ${qRows}
+    <div class="page-break">
+      <h1>${esc(e.name)} · 错题重考参考答案（教师用）</h1>
+      <table><thead><tr><th>重考题号</th><th>原卷题号</th><th>题型</th><th>分值</th><th>标准答案</th><th>考点/备注</th></tr></thead><tbody>${ansRows}</tbody></table>
+    </div>
+  </body></html>`);
+  w.document.close();
+  setTimeout(() => { try { w.print(); } catch (err) { } }, 300);
+}
+function printRetestStudentPapers(e) {
+  const all = retestStudentWrongs(e);
+  const pickedSet = new Set(Array.isArray(UI.retestSids) ? UI.retestSids : []);
+  const list = all.filter((x) => x.wrongs.length > 0 && pickedSet.has(x.s.id));
+  if (!list.length) { toast('请先勾选至少 1 位有错题的学生'); return; }
+  const fullExam = examFullScore(e);
+  const w = window.open('', '_blank');
+  if (!w) { toast('浏览器拦截了打印窗口'); return; }
+  const pages = list.map((item, idx) => {
+    const rows = item.wrongs.map((wr, qi) => {
+      const origInfo = wr.k.type === 'choice'
+        ? `原答：<b>${esc(wr.answer || '未答')}</b>`
+        : `原得：<b>${wr.got}/${wr.full} 分</b>`;
+      return `<div class="q-box">
+        <div class="q-head"><b>重做 ${qi + 1}</b><span class="badge">原卷第 ${wr.k.no} 题</span><span class="badge">${esc(qTypeDef(wr.k.type).short)} · ${wr.full} 分</span><span class="orig">${origInfo}</span></div>
+        ${wr.k.kp ? `<div class="q-kp">考点 / 题干：${esc(wr.k.kp)}</div>` : ''}
+        <div class="q-ans">订正与重做过程：</div>
+      </div>`;
+    }).join('');
+    return `<section class="${idx < list.length - 1 ? 'stu-page' : ''}">
+      <h1>${esc(e.name)} · 个人错题重考单</h1>
+      <div class="sub">${esc(examClassName(e))} · ${esc(e.subject)} · ${dstr()}</div>
+      <div class="info"><span>姓名：<b>${esc(item.s.name)}</b></span><span>学号/编号：<b>${esc(rollNoOf(item.s) || item.s.no || '—')}</b></span><span>原考得分：<b>${item.total}/${fullExam}</b></span><span>需重做：<b>${item.wrongs.length} 题</b></span></div>
+      ${rows}
+      <div class="sign-row"><span>学生签字：____________</span><span>复查过关：□ 已过关　□ 需再练</span><span>老师签字：____________</span></div>
+    </section>`;
+  }).join('');
+  w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${esc(e.name)} · 学生个人错题重考单</title><style>
+    body{font-family:"PingFang SC","Microsoft YaHei",sans-serif;padding:24px;color:#171717;line-height:1.55}
+    .stu-page{page-break-after:always;margin-bottom:36px}
+    h1{font-size:19px;text-align:center;margin:0 0 4px}.sub{text-align:center;color:#666;font-size:12px;margin-bottom:12px}
+    .info{display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px;font-size:13px;padding:9px 12px;background:#f7f7f5;border:1px solid #e2e2de;border-radius:8px;margin-bottom:14px}
+    .q-box{border:1px solid #dcdcd8;border-radius:8px;padding:9px 12px;margin-bottom:10px;page-break-inside:avoid}
+    .q-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px}
+    .badge{font-size:11px;background:#f2f2ef;padding:2px 7px;border-radius:4px;color:#444}
+    .orig{margin-left:auto;font-size:12px;color:#b03228}
+    .q-kp{font-size:12px;color:#333;margin-top:5px}
+    .q-ans{margin-top:7px;border-top:1px dashed #d8d8d4;padding-top:6px;min-height:66px;font-size:11.5px;color:#888}
+    .sign-row{display:flex;justify-content:space-between;gap:14px;margin-top:16px;padding-top:10px;border-top:1px solid #ddd;font-size:12.5px}
+    @media print{body{padding:0}.stu-page{margin-bottom:0}}</style></head><body>${pages}</body></html>`);
+  w.document.close();
+  setTimeout(() => { try { w.print(); } catch (err) { } }, 300);
+}
+function exportRetestCSV(e) {
+  const all = retestStudentWrongs(e).filter((x) => x.wrongs.length > 0);
+  if (!all.length) { toast('本次考试没有错题记录'); return; }
+  const rows = [['姓名', '编号/学号', '原考总分', '错题数', '错题题号', '错题明细']];
+  all.forEach((x) => {
+    const nos = x.wrongs.map((w) => '第' + w.k.no + '题').join('、');
+    const detail = x.wrongs.map((w) => `第${w.k.no}题(${w.k.type === 'choice' ? '选' + (w.answer || '空') + '/标' + (w.k.answer || '') : w.got + '/' + w.full + '分'}${w.k.kp ? ':' + w.k.kp : ''})`).join('；');
+    rows.push([x.s.name, rollNoOf(x.s) || x.s.no || '', x.total, x.wrongs.length, nos, detail]);
+  });
+  downloadFile(`${examClassName(e)}-${e.name}-错题重考清单.csv`, toCSV(rows), 'text/csv;charset=utf-8');
+  toast('错题清单已导出');
+}
+function renderRetest() {
+  const e = retestExam();
+  if (!e) { UI.page = 'exams'; renderExamList(); return; }
+  const { n, items } = analysisQuestionStats(e);
+  const stuWrongs = retestStudentWrongs(e);
+  const stuWithWrong = stuWrongs.filter((x) => x.wrongs.length > 0);
+  const mode = UI.retestMode === 'student' ? 'student' : 'class';
+  const selNos = retestSelectedNos(e);
+  const selSet = new Set(selNos);
+  const selItems = items.filter((x) => selSet.has(+x.k.no));
+  const selScore = r1(selItems.reduce((a, x) => a + x.full, 0));
+  const targetStuIds = new Set();
+  selItems.forEach((x) => x.lost.forEach((it) => targetStuIds.add(it.s.id)));
+  const related = retestRelatedExams(e);
+
+  let h = `<div class="main-scroll"><div class="page-head">
+    <div><button class="btn btn-light btn-sm" data-act="retest-back">‹ 返回成绩</button>
+      <h1 style="margin-top:10px">错题重考</h1>
+      <div class="sub">${esc(e.name)} · ${esc(examClassName(e))} · ${esc(e.subject)} · 参考 ${n} 人</div>
+    </div><div class="grow"></div>
+    <button class="btn btn-light" data-act="exam-analysis" data-id="${e.id}">学情分析</button>
+    <button class="btn btn-light" data-act="retest-export">导出错题清单 CSV</button>
+  </div>`;
+
+  if (!items.length || !n) {
+    h += `<div class="empty-state"><b>还没有可分析的错题数据</b>请先在成绩页录入或导入学生逐题成绩（支持 Excel 粘贴、扫描阅卷或 AI 批改），再回到这里生成错题重考。<div style="margin-top:12px"><button class="btn btn-dark btn-sm" data-act="retest-back">去录入 / 导入成绩</button></div></div></div>`;
+    $('#main').innerHTML = h;
+    return;
+  }
+
+  h += `<div class="analysis-sum">
+    <div class="tile"><b>${n}</b><span>参考人数</span></div>
+    <div class="tile"><b>${items.filter((x) => x.lostCount > 0).length}</b><span>有失分题数</span></div>
+    <div class="tile"><b>${selItems.length}</b><span>已选重考题</span></div>
+    <div class="tile"><b>${selScore}</b><span>重考满分</span></div>
+    <div class="tile"><b>${targetStuIds.size}</b><span>涉及错题人数</span></div>
+  </div>`;
+
+  h += `<div class="rt-mode-bar">
+    <div class="seg">
+      <button class="${mode === 'class' ? 'on' : ''}" data-act="retest-mode" data-mode="class">全班高频错题重考</button>
+      <button class="${mode === 'student' ? 'on' : ''}" data-act="retest-mode" data-mode="student">学生个人错题单（一人一卷）</button>
+    </div>
+    <span class="muted" style="font-size:12px">${mode === 'class' ? '筛选共性错题，一键创建重考场次、打印统一重考卷或生成 AI 变式卷' : '按每位学生自己的错题自动分页，一键打印专属订正重考单'}</span>
+  </div>`;
+
+  if (mode === 'class') {
+    const sorted = items.slice().sort((a, b) => b.rate - a.rate || (+a.k.no) - (+b.k.no));
+    h += `<div class="panel">
+      <div class="panel-row" style="flex-wrap:wrap;gap:8px;margin-bottom:10px">
+        <div class="grow"><div class="panel-title">① 勾选重考错题</div><div class="panel-sub" style="margin-bottom:0">按失分率从高到低排列；可补充每道题的考点/题干备注，打印重考卷或 AI 出变式题时会自动带上</div></div>
+        <div class="rt-quick-picks">
+          <button class="btn btn-light btn-sm" data-act="retest-pick" data-rule="30">失分 ≥30%</button>
+          <button class="btn btn-light btn-sm" data-act="retest-pick" data-rule="50">失分 ≥50%</button>
+          <button class="btn btn-light btn-sm" data-act="retest-pick" data-rule="top5">最高 5 题</button>
+          <button class="btn btn-light btn-sm" data-act="retest-pick" data-rule="all">全部错题</button>
+          <button class="btn btn-light btn-sm" data-act="retest-pick" data-rule="none">清空</button>
+        </div>
+      </div>
+      <div class="analysis-wrap"><table class="analysis-table rt-table">
+        <thead><tr><th style="width:42px">选</th><th>原题号</th><th>题型</th><th>分值</th><th>失分人数</th><th>失分率</th><th>标准答案</th><th style="width:240px">考点 / 题干备注（选填）</th></tr></thead>
+        <tbody>${sorted.map((x) => {
+          const checked = selSet.has(+x.k.no);
+          const lv = x.rate >= 0.5 ? 'hot' : x.rate >= 0.3 ? 'warm' : '';
+          return `<tr class="${checked ? 'rt-sel' : ''}">
+            <td><input type="checkbox" data-act="retest-toggle-no" data-no="${x.k.no}" ${checked ? 'checked' : ''}></td>
+            <td><b>第 ${x.k.no} 题</b></td>
+            <td>${esc(qTypeDef(x.k.type).short)}</td>
+            <td>${x.full}</td>
+            <td>${x.lostCount}/${n}</td>
+            <td><span class="q-rate ${lv}">${pctText(x.rate)}</span></td>
+            <td class="rt-ans">${esc(x.k.answer || '—')}</td>
+            <td><input class="inp rt-kp-inp" data-retest-kp="${x.k.no}" value="${esc(x.k.kp || '')}" maxlength="40" placeholder="如：欧姆定律电路故障"></td>
+          </tr>`;
+        }).join('')}</tbody>
+      </table></div>
+      <div class="rt-strat-sec">
+        <div class="rt-strat-head">
+          <b>② 选择重考出题方式</b>
+          <div class="rt-mul">
+            <span>每题出</span>
+            <div class="seg">${[1, 2, 3].map((m) => `<button class="${(+UI.retestCountMul || 1) === m ? 'on' : ''}" data-act="retest-mul" data-mul="${m}">${m} 题</button>`).join('')}</div>
+          </div>
+        </div>
+        <div class="rt-strat-grid">${RETEST_STRATEGIES.map((st) => {
+          const on = retestStrategyDef(UI.retestStrategy).k === st.k;
+          return `<button type="button" class="rt-strat-card ${on ? 'on' : ''}" data-act="retest-strategy" data-key="${st.k}"><b>${esc(st.label)}</b><span>${esc(st.desc)}</span></button>`;
+        }).join('')}</div>
+        <div class="rt-note-row">
+          <input class="inp" id="retestNote" value="${esc(UI.retestNote || '')}" maxlength="120" placeholder="补充出题要求（选填），如：贴近中考真题风格、计算数值尽量凑整、附易错点解析">
+        </div>
+      </div>
+      <div class="rt-actions">
+        <button class="btn btn-dark" data-act="retest-create" ${selItems.length && !RO ? '' : 'disabled'}>创建错题重考场次（${selItems.length} 题）</button>
+        <button class="btn btn-light" data-act="retest-print-class" ${selItems.length ? '' : 'disabled'}>打印全班重考卷</button>
+        <button class="btn btn-light" data-act="retest-ai-copy" ${selItems.length ? '' : 'disabled'}>复制「${esc(retestStrategyDef(UI.retestStrategy).label)}」AI 提示词</button>
+        <button class="btn btn-light" data-act="retest-ai-run" ${selItems.length && !UI.retestAiRunning ? '' : 'disabled'}>${UI.retestAiRunning ? 'AI 出题中…' : `AI 一键生成（${esc(retestStrategyDef(UI.retestStrategy).label)}）`}</button>
+      </div>
+      ${UI.retestAiError ? `<div class="ai-error" style="margin-top:10px;padding:9px 11px;border-radius:9px">${esc(UI.retestAiError)}</div>` : ''}
+      ${UI.retestAiText ? `<div class="rt-ai-box"><div class="panel-row" style="margin-bottom:8px"><b>AI 变式重考卷草稿</b><span class="grow"></span><button class="btn btn-light btn-sm" data-act="retest-ai-copy-out">复制试卷</button><button class="btn btn-light btn-sm" data-act="retest-ai-print">打印变式卷</button></div><pre class="rt-ai-pre">${esc(UI.retestAiText)}</pre></div>` : ''}
+    </div>`;
+  } else {
+    const q = String(UI.retestSearch || '').trim();
+    const filtered = stuWithWrong.filter((x) => !q || x.s.name.includes(q) || String(x.s.no || '').includes(q));
+    if (!Array.isArray(UI.retestSids)) UI.retestSids = stuWithWrong.map((x) => x.s.id);
+    const sidSet = new Set(UI.retestSids);
+    const pickedN = stuWithWrong.filter((x) => sidSet.has(x.s.id)).length;
+    h += `<div class="panel">
+      <div class="panel-row" style="flex-wrap:wrap;gap:8px;margin-bottom:10px">
+        <div class="grow"><div class="panel-title">个人专属错题单（共 ${stuWithWrong.length} 人有错题）</div><div class="panel-sub" style="margin-bottom:0">勾选需要重考的学生，点击打印会自动按「一人一页」排版，只印该生自己的错题</div></div>
+        <input class="inp" id="retestSearch" style="width:170px;height:32px" value="${esc(q)}" placeholder="搜学生姓名 / 学号">
+        <button class="btn btn-light btn-sm" data-act="retest-stu-all">全选</button>
+        <button class="btn btn-light btn-sm" data-act="retest-stu-none">清空</button>
+        <button class="btn btn-dark btn-sm" data-act="retest-print-students" ${pickedN ? '' : 'disabled'}>打印个人重考单（${pickedN} 人）</button>
+      </div>
+      ${filtered.length ? `<div class="rt-stu-list">${filtered.map((x) => {
+        const checked = sidSet.has(x.s.id);
+        return `<label class="rt-stu-card ${checked ? 'on' : ''}">
+          <input type="checkbox" data-act="retest-toggle-stu" data-sid="${x.s.id}" ${checked ? 'checked' : ''}>
+          <div class="rt-stu-who">${avatar(x.s, 30)}<div><b>${esc(x.s.name)}</b><span>原考 ${x.total} 分 · 错 <b>${x.wrongs.length}</b> 题</span></div></div>
+          <div class="rt-stu-tags">${x.wrongs.map((w) => `<span class="tag ${w.got === 0 ? 'red' : 'amber'}">第${w.k.no}题${w.k.type === 'choice' ? ' ' + esc(w.answer || '空') : ' ' + w.got + '/' + w.full}</span>`).join('')}</div>
+        </label>`;
+      }).join('')}</div>` : '<div class="empty-state" style="padding:26px 0"><b>没有匹配到有错题的学生</b></div>'}
+    </div>`;
+  }
+
+  // 重考场次与过关率对比
+  h += `<div class="panel">
+    <div class="panel-title">② 重考记录与过关对比</div>
+    <div class="panel-sub">创建「错题重考场次」并录入重考成绩后，这里会自动对比每道题的原考失分率与重考失分率</div>`;
+  if (!related.length) {
+    h += `<div class="att-note">还没有由本场考试创建的重考场次。点击上方「创建错题重考场次」即可开始追踪重考成绩。</div>`;
+  } else {
+    h += related.map((rt) => {
+      const rtEntered = examEnteredCount(rt);
+      const cmp = retestCompareRows(e, rt);
+      return `<div class="rt-track-card">
+        <div class="panel-row" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
+          <div><b>${esc(rt.name)}</b>${rt.retestStrategy ? ` <span class="tag violet">${esc(retestStrategyDef(rt.retestStrategy).label)}</span>` : ''} <span class="muted" style="font-size:12px">${esc(rt.date)} · ${rt.key.length} 题 · 已录 ${rtEntered}/${examRoster(rt).length} 人 · 均分 ${examAverage(rt)}/${examFullScore(rt)}</span></div>
+          <span class="grow"></span>
+          <button class="btn btn-dark btn-sm" data-act="exam-open" data-id="${rt.id}">录重考分 / 打答题卡</button>
+          <button class="btn btn-light btn-sm" data-act="exam-analysis" data-id="${rt.id}">重考分析</button>
+        </div>
+        ${rtEntered ? `<div class="rt-cmp-grid">${cmp.map((r) => {
+          const improved = r.diff != null && r.diff > 0;
+          const worse = r.diff != null && r.diff < 0;
+          return `<div class="rt-cmp-item">
+            <div class="rt-cmp-top"><b>重考第${r.no}题</b><span>原第${r.srcNo}题 · ${esc(r.type)}</span></div>
+            <div class="rt-cmp-vals"><span>${r.origRate != null ? pctText(r.origRate) : '—'}</span><i>→</i><b>${pctText(r.rtRate)}</b>
+              ${r.diff != null ? `<em class="${improved ? 'up' : worse ? 'dn' : ''}">${improved ? '↓' + pctText(r.diff) : worse ? '↑' + pctText(-r.diff) : '持平'}</em>` : ''}
+            </div>
+          </div>`;
+        }).join('')}</div>` : '<div class="att-note">重考场次尚未录入成绩，录入后自动展示逐题失分率变化。</div>'}
+      </div>`;
+    }).join('');
+  }
+  h += `</div></div>`;
+  $('#main').innerHTML = h;
+  const noteInp = $('#retestNote');
+  if (noteInp) {
+    noteInp.addEventListener('input', () => { UI.retestNote = noteInp.value; });
+  }
+  const srch = $('#retestSearch');
+  if (srch) {
+    srch.addEventListener('input', () => {
+      UI.retestSearch = srch.value;
+      const pos = srch.selectionStart;
+      renderRetest();
+      const el = $('#retestSearch');
+      if (el) { el.focus(); if (pos != null) el.setSelectionRange(pos, pos); }
+    });
+  }
 }
 /* ---------- 成绩班级管理（v0.20） ---------- */
 function openExamClasses() {
@@ -4626,22 +5986,1139 @@ function applyKeyScan() {
   toast('答案卡已生成，请核对后保存');
 }
 
+function parsePaperSectionMeta(heading) {
+  const s = String(heading || '');
+  let type = 'fill';
+  if (/单选|多选|选择/.test(s)) type = 'choice';
+  else if (/填空/.test(s)) type = 'fill';
+  else if (/计算|综合应用|解答题/.test(s)) type = 'calc';
+  else if (/作图|实验|探究|问答|简答/.test(s)) type = 'experiment';
+  const mPerQ = s.match(/每(?:小)?题\s*(\d+(?:\.\d+)?)\s*分/);
+  const mPerBlank = s.match(/每空\s*(\d+(?:\.\d+)?)\s*分/);
+  const mPerDraw = s.match(/每个?作图\s*(\d+(?:\.\d+)?)\s*分/);
+  return {
+    type,
+    perQ: mPerQ ? r1(+mPerQ[1]) : 0,
+    perBlank: mPerBlank ? r1(+mPerBlank[1]) : 0,
+    perDraw: mPerDraw ? r1(+mPerDraw[1]) : 0,
+    title: s
+  };
+}
+function splitCircledAnswers(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return [];
+  const marks = /[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮]\s*[.．、]?\s*/g;
+  if (marks.test(s)) {
+    return s.split(marks).map((x) => x.trim()).filter((_, i) => i > 0);
+  }
+  const sub = /[（(]\s*\d+\s*[)）]\s*/g;
+  if (sub.test(s)) {
+    const parts = s.split(sub).map((x) => x.trim()).filter((_, i) => i > 0);
+    if (parts.length > 1) return parts;
+  }
+  return [];
+}
+function countPaperBlanks(stemLines) {
+  const full = stemLines.join('\n');
+  const subRe = /(?:^|\n)\s*[（(]\s*(\d+)\s*[)）]/g;
+  const subMatches = [];
+  let m;
+  while ((m = subRe.exec(full)) !== null) subMatches.push({ idx: m.index, no: +m[1] });
+  if (subMatches.length >= 2) {
+    const parts = [];
+    for (let i = 0; i < subMatches.length; i++) {
+      const seg = full.slice(subMatches[i].idx, i + 1 < subMatches.length ? subMatches[i + 1].idx : full.length);
+      const cnt = (seg.match(/_{2,}/g) || []).length;
+      if (cnt > 0) parts.push({ blanks: clamp(cnt, 1, 15) });
+    }
+    if (parts.length) {
+      const total = clamp(parts.reduce((a, p) => a + p.blanks, 0), 1, 15);
+      return { blanks: total, parts };
+    }
+  }
+  const total = clamp((full.match(/_{2,}/g) || []).length || 1, 1, 15);
+  return { blanks: total, parts: null };
+}
+function parsePaperTextToKey(rawText, opts = {}) {
+  const lines = String(rawText || '').replace(/\r\n?/g, '\n').split('\n').map((l) => l.trim()).filter(Boolean);
+  if (!lines.length) throw new Error('试卷文本为空');
+  const tailAnswers = {};
+  const bodyLines = [];
+  // 先识别表格答案行（题号\t1\t2... + 答案\tA\tB...）和文末短答案表（1、A）
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (l.includes('\t')) {
+      const cells = l.split('\t').map((x) => x.trim());
+      if (/^题号/.test(cells[0]) && i + 1 < lines.length && lines[i + 1].includes('\t')) {
+        const nextCells = lines[i + 1].split('\t').map((x) => x.trim());
+        if (/^答案/.test(nextCells[0])) {
+          for (let c = 1; c < Math.min(cells.length, nextCells.length); c++) {
+            const no = parseInt(cells[c], 10);
+            const ans = nextCells[c];
+            if (no > 0 && ans) tailAnswers[no] = ans;
+          }
+          i++;
+          continue;
+        }
+      }
+    }
+    bodyLines.push(l);
+  }
+  // 从末尾剥离连续的 "1、A" / "12. C" 短答案行
+  let cutIdx = bodyLines.length;
+  const tailShort = [];
+  for (let i = bodyLines.length - 1; i >= 0; i--) {
+    const m = bodyLines[i].match(/^(\d{1,3})\s*[、.．]\s*([A-F]{1,4})$/i);
+    if (m) { tailShort.push([+m[1], m[2].toUpperCase()]); cutIdx = i; }
+    else if (/^(参考答案|答案|选择题答案)[:：]?$/.test(bodyLines[i])) { cutIdx = i; }
+    else if (tailShort.length >= 3) break;
+    else { tailShort.length = 0; cutIdx = bodyLines.length; break; }
+  }
+  if (tailShort.length >= 3) {
+    tailShort.forEach(([no, ans]) => { if (!tailAnswers[no]) tailAnswers[no] = ans; });
+    bodyLines.length = cutIdx;
+  }
+
+  let section = { type: 'choice', perQ: 2, perBlank: 0, perDraw: 0, title: '' };
+  let paperTitle = '';
+  const rawQuestions = [];
+  let cur = null;
+  let mode = 'stem'; // 'stem' | 'answer' | 'detail'
+  let lastNo = 0;
+  let sectionJustStarted = false;
+
+  const extractImgTokens = (s) => {
+    const ids = [];
+    const clean = String(s || '').replace(/\[\[IMG:(rId\d+)\]\]/g, (_, id) => { ids.push(id); return ''; }).replace(/[ \t]+/g, ' ').trim();
+    return { clean, ids };
+  };
+
+  for (let i = 0; i < bodyLines.length; i++) {
+    const { clean: l, ids: lineImgs } = extractImgTokens(bodyLines[i]);
+    if (!l && !lineImgs.length) continue;
+    if (!paperTitle && i < 3 && l && !/^(学校|姓名|班级|考号|[一二三四五六七八九十]+[、.．])/.test(l)) {
+      paperTitle = l.slice(0, 40);
+    }
+    const secM = l.match(/^([一二三四五六七八九十]+)\s*[、.．]\s*(.+)$/);
+    if (secM && /选择|单选|多选|填空|作图|实验|探究|计算|解答|综合|问答|简答/.test(secM[2])) {
+      section = parsePaperSectionMeta(secM[2]);
+      sectionJustStarted = true;
+      mode = 'stem';
+      cur = null;
+      continue;
+    }
+    if (/^【答案】/.test(l)) {
+      if (cur) {
+        const rest = l.replace(/^【答案】\s*/, '').trim();
+        if (rest) cur.ansLines.push(rest);
+        mode = 'answer';
+      }
+      continue;
+    }
+    if (/^【(?:解析|详解|分析|点睛|考点)】/.test(l)) {
+      if (cur) {
+        const rest = l.replace(/^【(?:解析|详解|分析|点睛|考点)】\s*/, '').trim();
+        if (rest) cur.detailLines.push(rest);
+        mode = 'detail';
+      }
+      continue;
+    }
+    const qM = l.match(/^(\d{1,3})\s*[.．、]\s*(.*)$/);
+    if (qM) {
+      const qNo = +qM[1];
+      const isNext = (lastNo === 0 && qNo >= 1 && qNo <= 5)
+        || (qNo === lastNo + 1)
+        || (sectionJustStarted && (qNo === 1 || (qNo > lastNo && qNo <= lastNo + 3)))
+        || (mode !== 'detail' && qNo > lastNo && qNo <= lastNo + 3);
+      if (isNext) {
+        cur = {
+          origNo: qNo,
+          section: Object.assign({}, section),
+          stemLines: qM[2] ? [qM[2]] : [],
+          stemImages: lineImgs.slice(),
+          ansLines: [],
+          detailLines: []
+        };
+        rawQuestions.push(cur);
+        lastNo = qNo;
+        sectionJustStarted = false;
+        mode = 'stem';
+        continue;
+      }
+    }
+    if (!cur) continue;
+    if (mode === 'answer') {
+      if (l && !/^【/.test(l)) cur.ansLines.push(l);
+    } else if (mode === 'detail') {
+      if (l && cur.detailLines.join('').length < 280) cur.detailLines.push(l);
+    } else {
+      if (l) cur.stemLines.push(l);
+      if (lineImgs.length) cur.stemImages.push(...lineImgs);
+    }
+  }
+
+  if (!rawQuestions.length) {
+    throw new Error('未识别出标准题目结构（如「一、选择题」「1. ...」），请确认文件是文本型试卷');
+  }
+
+  let choiceScore = 2;
+  const firstChoiceSec = rawQuestions.find((q) => q.section.type === 'choice' && q.section.perQ > 0);
+  if (firstChoiceSec) choiceScore = firstChoiceSec.section.perQ;
+
+  const key = rawQuestions.map((q, idx) => {
+    const type = q.section.type;
+    const stem = q.stemLines.join(' ').replace(/\s+/g, ' ').trim().slice(0, 600);
+    const rawAns = q.ansLines.join(' ').replace(/\s+/g, ' ').trim();
+    const tailAns = tailAnswers[q.origNo] || '';
+    const detail = q.detailLines.join(' ').replace(/\s+/g, ' ').trim();
+
+    if (type === 'choice') {
+      const ansSource = rawAns || tailAns;
+      const mOpt = ansSource.match(/[A-F]+/i);
+      return {
+        no: idx + 1,
+        type: 'choice',
+        score: q.section.perQ || choiceScore,
+        answer: mOpt ? mOpt[0].toUpperCase() : '',
+        kp: '',
+        stem
+      };
+    }
+
+    if (type === 'fill') {
+      let blankAnswers = splitCircledAnswers(rawAns);
+      const stemInfo = countPaperBlanks(q.stemLines);
+      if (!blankAnswers.length && rawAns) {
+        if (stemInfo.blanks > 1 && /[|｜;；、]/.test(rawAns)) {
+          const trySplit = rawAns.split(/[|｜;；]/).map((x) => x.trim()).filter(Boolean);
+          blankAnswers = trySplit.length === stemInfo.blanks ? trySplit : [rawAns];
+        } else {
+          blankAnswers = [rawAns];
+        }
+      }
+      const blanks = clamp(blankAnswers.length || stemInfo.blanks || 1, 1, 15);
+      while (blankAnswers.length < blanks) blankAnswers.push('');
+      blankAnswers = blankAnswers.slice(0, blanks);
+      const perB = q.section.perBlank || 0;
+      const score = perB > 0 ? r1(blanks * perB) : (q.section.perQ || r1(blanks * 2));
+      const blankScores = perB > 0 ? Array(blanks).fill(perB) : splitScore(score, blanks);
+      const item = {
+        no: idx + 1,
+        type: 'fill',
+        score,
+        answer: blankAnswers.join('|'),
+        blanks,
+        blankAnswers,
+        blankScores,
+        kp: '',
+        stem
+      };
+      if (blankAnswers.some((a) => String(a || '').length >= 10)) item.widthMode = 'full';
+      if (stemInfo.parts && stemInfo.parts.reduce((a, p) => a + p.blanks, 0) === blanks) {
+        item.parts = stemInfo.parts;
+      }
+      return item;
+    }
+
+    if (type === 'experiment') {
+      const isDraw = /作图|画出|画图|作出|光路图|示意图/.test(stem) && !/(?:^|\s)[（(]1[)）]/.test(stem);
+      const circled = splitCircledAnswers(rawAns);
+      const stemInfo = countPaperBlanks(q.stemLines);
+      const expAsFill = opts.expAsFill !== false;
+      const hasRawBlanks = (q.stemLines.join('\n').match(/_{2,}/g) || []).length > 0;
+      // 物理实验题如果是填空式（非纯作图，且有分空答案或题干下划线空），默认转为按空自动判分的填空题（通栏加长）
+      if (expAsFill && !isDraw && (circled.length >= 2 || hasRawBlanks)) {
+        let blankAnswers = circled.slice();
+        const blanks = clamp(blankAnswers.length || stemInfo.blanks || 1, 1, 15);
+        while (blankAnswers.length < blanks) blankAnswers.push('');
+        blankAnswers = blankAnswers.slice(0, blanks);
+        const perB = q.section.perBlank || 0;
+        const score = perB > 0 ? r1(blanks * perB) : (q.section.perQ || r1(blanks * 1));
+        const blankScores = perB > 0 ? Array(blanks).fill(perB) : splitScore(score, blanks);
+        const item = {
+          no: idx + 1,
+          type: 'fill',
+          score: clamp(roundHalf(score), 0.5, 100),
+          answer: blankAnswers.join('|'),
+          blanks,
+          blankAnswers,
+          blankScores,
+          widthMode: 'full',
+          kp: '',
+          stem
+        };
+        if (stemInfo.parts && stemInfo.parts.reduce((a, p) => a + p.blanks, 0) === blanks) {
+          item.parts = stemInfo.parts;
+        }
+        return item;
+      }
+      let score = q.section.perQ || 6;
+      if (isDraw && q.section.perDraw > 0) score = q.section.perDraw;
+      else if (q.section.perBlank > 0) {
+        const n = circled.length || (stemInfo.blanks > 0 ? stemInfo.blanks : 1);
+        score = r1(n * q.section.perBlank);
+      } else if (isDraw) {
+        score = 2;
+      }
+      let answer = '';
+      if (circled.length) {
+        answer = circled.map((a, i) => `(${i + 1})${a || '见图'}`).join('；');
+      } else if (rawAns) {
+        answer = rawAns;
+      } else if (isDraw) {
+        answer = '按图给分（作图规范、线条/箭头/标注完整）';
+      }
+      const expItem = {
+        no: idx + 1,
+        type: 'experiment',
+        score: clamp(roundHalf(score), 0.5, 100),
+        answer: answer.slice(0, 500),
+        kp: '',
+        stem
+      };
+      if (opts.images && Array.isArray(q.stemImages) && q.stemImages.length) {
+        const firstId = q.stemImages.find((rid) => typeof opts.images[rid] === 'string' && opts.images[rid].startsWith('data:image/'));
+        if (firstId) expItem.drawImage = opts.images[firstId];
+      }
+      return expItem;
+    }
+
+    // calc
+    const cleanCalcAns = rawAns.replace(/[（(]\d+[)）]\s*/g, '').replace(/[；;，,。.\s]/g, '');
+    const calcAns = cleanCalcAns.length >= 2 ? rawAns : (detail ? detail.slice(0, 220) : rawAns);
+    return {
+      no: idx + 1,
+      type: 'calc',
+      score: q.section.perQ || 8,
+      answer: calcAns.slice(0, 500),
+      kp: '',
+      stem
+    };
+  });
+
+  const counts = { choice: 0, fill: 0, experiment: 0, calc: 0 };
+  let answered = 0;
+  let drawImageCount = 0;
+  key.forEach((k) => {
+    counts[k.type] = (counts[k.type] || 0) + 1;
+    if (String(k.answer || '').replace(/\|/g, '').trim()) answered++;
+    if (k.drawImage) drawImageCount++;
+  });
+  return { paperTitle, choiceScore, key, counts, answered, drawImageCount, total: key.length };
+}
+
+function setKeyImportBanner(html, tone) {
+  const el = $('#keyImportInfo');
+  if (!el) return;
+  if (!html) { el.className = 'key-import-banner hide'; el.innerHTML = ''; return; }
+  el.className = 'key-import-banner' + (tone ? ' ' + tone : '');
+  el.innerHTML = html;
+}
+
+/* ---------- 纯前端试卷解析（DOCX / ZIP，零依赖，支持 GitHub Pages 与单文件离线） ---------- */
+function decodeXmlEntitiesBrowser(s) {
+  return String(s || '')
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => { try { return String.fromCodePoint(parseInt(h, 16)); } catch (e) { return ''; } })
+    .replace(/&#(\d+);/g, (_, d) => { try { return String.fromCodePoint(parseInt(d, 10)); } catch (e) { return ''; } })
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+}
+
+function uint8ToBase64(u8) {
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < u8.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, u8.subarray(i, Math.min(i + chunk, u8.length)));
+  }
+  return btoa(bin);
+}
+
+function decodeZipName(raw, isUtf8) {
+  if (isUtf8) return new TextDecoder('utf-8').decode(raw);
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(raw);
+  } catch (e) {
+    try { return new TextDecoder('gbk').decode(raw); }
+    catch (e2) { return new TextDecoder('utf-8').decode(raw); }
+  }
+}
+
+async function inflateRawBrowser(u8) {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('当前浏览器版本较旧，不支持直接解压 .docx / .zip，请升级 Chrome / Edge / Safari 或使用本地版');
+  }
+  const ds = new DecompressionStream('deflate-raw');
+  const writer = ds.writable.getWriter();
+  const writePromise = writer.write(u8).then(() => writer.close());
+  const ab = await new Response(ds.readable).arrayBuffer();
+  await writePromise;
+  return new Uint8Array(ab);
+}
+
+function unzipEntriesBrowser(u8) {
+  const minEocd = 22;
+  if (!(u8 instanceof Uint8Array) || u8.length < minEocd) throw new Error('压缩包格式不正确');
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  let eocdOff = -1;
+  const start = Math.max(0, u8.length - 65557);
+  for (let i = u8.length - minEocd; i >= start; i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) { eocdOff = i; break; }
+  }
+  if (eocdOff < 0) throw new Error('不是有效的 ZIP / DOCX 文件');
+  const cdCount = dv.getUint16(eocdOff + 10, true);
+  const cdOffset = dv.getUint32(eocdOff + 16, true);
+  const entries = [];
+  let p = cdOffset;
+  for (let i = 0; i < cdCount && p + 46 <= u8.length; i++) {
+    if (dv.getUint32(p, true) !== 0x02014b50) break;
+    const flags = dv.getUint16(p + 8, true);
+    const method = dv.getUint16(p + 10, true);
+    const compSize = dv.getUint32(p + 20, true);
+    const uncompSize = dv.getUint32(p + 24, true);
+    const nameLen = dv.getUint16(p + 28, true);
+    const extraLen = dv.getUint16(p + 30, true);
+    const commentLen = dv.getUint16(p + 32, true);
+    const lfhOffset = dv.getUint32(p + 42, true);
+    const nameRaw = u8.subarray(p + 46, p + 46 + nameLen);
+    const name = decodeZipName(nameRaw, !!(flags & 0x0800));
+    entries.push({ name, method, compSize, uncompSize, lfhOffset });
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  async function readEntry(e) {
+    const o = e.lfhOffset;
+    if (o + 30 > u8.length || dv.getUint32(o, true) !== 0x04034b50) throw new Error('ZIP 条目损坏');
+    const nLen = dv.getUint16(o + 26, true);
+    const xLen = dv.getUint16(o + 28, true);
+    const dataStart = o + 30 + nLen + xLen;
+    const slice = u8.subarray(dataStart, dataStart + e.compSize);
+    if (e.method === 0) return slice;
+    if (e.method === 8) return await inflateRawBrowser(slice);
+    throw new Error('不支持的 ZIP 压缩方式：' + e.method);
+  }
+  return { entries, readEntry };
+}
+
+function probeImageMetaBrowser(u8, ext) {
+  if (!u8 || u8.length < 24) return null;
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const e = String(ext || '').toLowerCase();
+  if ((u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47) || e === 'png') {
+    return { mime: 'image/png', width: dv.getUint32(16, false), height: dv.getUint32(20, false) };
+  }
+  if ((u8[0] === 0xff && u8[1] === 0xd8) || e === 'jpg' || e === 'jpeg') {
+    let i = 2;
+    while (i + 8 < u8.length) {
+      if (u8[i] !== 0xff) break;
+      const marker = u8[i + 1];
+      const len = dv.getUint16(i + 2, false);
+      if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+        return { mime: 'image/jpeg', height: dv.getUint16(i + 5, false), width: dv.getUint16(i + 7, false) };
+      }
+      if (len < 2) break;
+      i += 2 + len;
+    }
+    return { mime: 'image/jpeg', width: 200, height: 120 };
+  }
+  if (u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x38 || e === 'gif') {
+    return { mime: 'image/gif', width: dv.getUint16(6, true), height: dv.getUint16(8, true) };
+  }
+  if (u8[0] === 0x52 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x46 &&
+      u8[8] === 0x57 && u8[9] === 0x45 && u8[10] === 0x42 && u8[11] === 0x50) {
+    return { mime: 'image/webp', width: 200, height: 120 };
+  }
+  return null;
+}
+
+function extractParagraphTextBrowser(pXml, imgOpts) {
+  const collectImgs = (xmlFrag) => {
+    if (!imgOpts || !imgOpts.validIds) return '';
+    let tokens = '';
+    const re = /r:(?:embed|id)="(rId\d+)"/g;
+    let m;
+    while ((m = re.exec(xmlFrag))) {
+      const rid = m[1];
+      if (imgOpts.validIds.has(rid)) {
+        imgOpts.usedIds.add(rid);
+        tokens += ' [[IMG:' + rid + ']] ';
+      }
+    }
+    return tokens;
+  };
+  const runs = pXml.match(/<w:r\b[\s\S]*?<\/w:r>/g);
+  if (!runs) {
+    const ts = pXml.match(/<w:t\b[^>]*>[\s\S]*?<\/w:t>/g) || [];
+    const txt = decodeXmlEntitiesBrowser(ts.map((t) => t.replace(/<[^>]+>/g, '')).join(''));
+    return (txt + collectImgs(pXml)).replace(/\u00a0/g, ' ').replace(/[ \t]+/g, ' ').trim();
+  }
+  let out = '';
+  for (const r of runs) {
+    const hasU = /<w:u\b(?![^>]*w:val="none")/i.test(r);
+    let rText = '';
+    const parts = r.match(/<w:t\b[^>]*>[\s\S]*?<\/w:t>|<w:tab\b[^>]*\/>|<w:br\b[^>]*\/>/g) || [];
+    for (const part of parts) {
+      if (part.startsWith('<w:tab')) rText += ' ';
+      else if (part.startsWith('<w:br')) rText += '\n';
+      else rText += decodeXmlEntitiesBrowser(part.replace(/<[^>]+>/g, ''));
+    }
+    if (hasU && !rText.trim() && rText.length >= 2) out += '____';
+    else out += rText;
+    if (imgOpts && (r.includes('r:embed=') || r.includes('r:id='))) {
+      out += collectImgs(r);
+    }
+  }
+  return out.replace(/\u00a0/g, ' ').replace(/[ \t]+/g, ' ').trim();
+}
+
+async function extractDocxContentBrowser(u8) {
+  const { entries, readEntry } = unzipEntriesBrowser(u8);
+  const docEntry = entries.find((e) => e.name === 'word/document.xml' || e.name.endsWith('/document.xml'));
+  if (!docEntry) throw new Error('DOCX 缺少正文 document.xml');
+  const utf8 = new TextDecoder('utf-8');
+  const xml = utf8.decode(await readEntry(docEntry));
+  const bodyMatch = xml.match(/<w:body\b[^>]*>([\s\S]*?)<\/w:body>/);
+  const body = bodyMatch ? bodyMatch[1] : xml;
+
+  const relMap = {};
+  const relEntry = entries.find((e) => e.name === 'word/_rels/document.xml.rels' || e.name.endsWith('/_rels/document.xml.rels'));
+  if (relEntry) {
+    const relXml = utf8.decode(await readEntry(relEntry));
+    const relRe = /<Relationship\b[^>]*>/g;
+    let rm;
+    while ((rm = relRe.exec(relXml))) {
+      const tag = rm[0];
+      const idM = tag.match(/\bId="(rId\d+)"/);
+      const tgtM = tag.match(/\bTarget="([^"]+)"/);
+      if (idM && tgtM && /media\//i.test(tgtM[1])) {
+        relMap[idM[1]] = tgtM[1].replace(/^\//, '');
+      }
+    }
+  }
+  const entryMap = new Map();
+  for (const e of entries) entryMap.set(e.name, e);
+  const candidateImages = {};
+  const validIds = new Set();
+  for (const rid of Object.keys(relMap)) {
+    const relTarget = relMap[rid];
+    const fullName = relTarget.startsWith('word/') ? relTarget : ('word/' + relTarget.replace(/^\.\//, ''));
+    const ent = entryMap.get(fullName);
+    if (!ent) continue;
+    try {
+      const imgBuf = await readEntry(ent);
+      if (imgBuf.length < 1200 || imgBuf.length > 350000) continue;
+      const ext = fullName.split('.').pop();
+      const meta = probeImageMetaBrowser(imgBuf, ext);
+      if (!meta) continue;
+      if (meta.width < 90 || meta.height < 45) continue;
+      validIds.add(rid);
+      candidateImages[rid] = 'data:' + meta.mime + ';base64,' + uint8ToBase64(imgBuf);
+    } catch (e) { /* skip unreadable media */ }
+  }
+  const imgOpts = { validIds, usedIds: new Set() };
+
+  const lines = [];
+  let pos = 0;
+  const len = body.length;
+  while (pos < len) {
+    const nextTbl = body.indexOf('<w:tbl', pos);
+    const nextP = body.indexOf('<w:p', pos);
+    if (nextTbl < 0 && nextP < 0) break;
+    const pickTbl = nextTbl >= 0 && (nextP < 0 || nextTbl < nextP);
+    if (pickTbl) {
+      const endTbl = body.indexOf('</w:tbl>', nextTbl);
+      if (endTbl < 0) break;
+      const tblXml = body.slice(nextTbl, endTbl + 8);
+      const rows = tblXml.match(/<w:tr\b[\s\S]*?<\/w:tr>/g) || [];
+      for (const tr of rows) {
+        const cells = tr.match(/<w:tc\b[\s\S]*?<\/w:tc>/g) || [];
+        const cellTexts = cells.map((tc) => {
+          const ps = tc.match(/<w:p\b[\s\S]*?<\/w:p>/g) || [];
+          return ps.map((p) => extractParagraphTextBrowser(p, imgOpts)).filter(Boolean).join(' ').trim();
+        });
+        if (cellTexts.some(Boolean)) lines.push(cellTexts.join('\t'));
+      }
+      pos = endTbl + 8;
+    } else {
+      const ch = body[nextP + 4];
+      if (ch !== '>' && ch !== ' ' && ch !== '/' && ch !== '\t' && ch !== '\r' && ch !== '\n') {
+        pos = nextP + 4;
+        continue;
+      }
+      const closeSelf = body.indexOf('/>', nextP);
+      const closeOpen = body.indexOf('>', nextP);
+      if (closeOpen < 0) break;
+      if (closeSelf >= 0 && closeSelf < closeOpen) {
+        pos = closeSelf + 2;
+        continue;
+      }
+      const endP = body.indexOf('</w:p>', closeOpen);
+      if (endP < 0) break;
+      const pXml = body.slice(nextP, endP + 6);
+      const txt = extractParagraphTextBrowser(pXml, imgOpts);
+      if (txt) lines.push(txt);
+      pos = endP + 6;
+    }
+  }
+  const images = {};
+  let totalBytes = 0;
+  const priorityIds = new Set();
+  const fallbackIds = new Set();
+  let curSecType = 'other';
+  let curInAnswer = false;
+  for (const line of lines) {
+    const clean = line.replace(/\[\[IMG:rId\d+\]\]/g, '').trim();
+    const secM = clean.match(/^[一二三四五六七八九十]+\s*[、.．]\s*(.+)$/);
+    if (secM) {
+      if (/作图|实验|探究|计算|解答|综合/.test(secM[1])) curSecType = 'draw_exp';
+      else if (/选择|单选|多选/.test(secM[1])) curSecType = 'choice';
+      else curSecType = 'other';
+      curInAnswer = false;
+    } else if (/^【(?:答案|解析|详解|分析|点睛|考点)】/.test(clean)) {
+      curInAnswer = true;
+    } else if (/^\d{1,3}\s*[.．、]/.test(clean)) {
+      curInAnswer = false;
+    }
+    const re = /\[\[IMG:(rId\d+)\]\]/g;
+    let m;
+    while ((m = re.exec(line))) {
+      if (!curInAnswer && curSecType === 'draw_exp') priorityIds.add(m[1]);
+      else if (!curInAnswer) fallbackIds.add(m[1]);
+    }
+  }
+  const orderedIds = [...priorityIds, ...fallbackIds];
+  for (const rid of orderedIds) {
+    const dataUrl = candidateImages[rid];
+    if (!dataUrl || images[rid]) continue;
+    if (totalBytes + dataUrl.length > 3200000) break;
+    images[rid] = dataUrl;
+    totalBytes += dataUrl.length;
+  }
+  return { text: lines.join('\n'), images };
+}
+
+async function extractPaperFileBrowser(file) {
+  const filename = String(file.name || '').trim();
+  const lower = filename.toLowerCase();
+  if (lower.endsWith('.txt') || lower.endsWith('.md')) {
+    return { text: await file.text(), images: null, sourceName: filename };
+  }
+  if (lower.endsWith('.pdf')) {
+    throw new Error('在线演示 / 单文件模式暂不支持直接解析 .pdf，请导入 Word 版 .docx 或 .zip 试卷（或本地启动 server.js）');
+  }
+  const u8 = new Uint8Array(await file.arrayBuffer());
+  if (lower.endsWith('.docx')) {
+    const doc = await extractDocxContentBrowser(u8);
+    return { text: doc.text, images: doc.images, sourceName: filename };
+  }
+  if (lower.endsWith('.zip') || (u8.length >= 2 && u8[0] === 0x50 && u8[1] === 0x4b)) {
+    const { entries, readEntry } = unzipEntriesBrowser(u8);
+    if (entries.some((e) => e.name === 'word/document.xml')) {
+      const doc = await extractDocxContentBrowser(u8);
+      return { text: doc.text, images: doc.images, sourceName: filename };
+    }
+    const docxEntries = entries.filter((e) => /\.docx$/i.test(e.name) && !e.name.startsWith('__MACOSX/'));
+    if (docxEntries.length) {
+      let best = null;
+      for (const ent of docxEntries) {
+        try {
+          const doc = await extractDocxContentBrowser(await readEntry(ent));
+          const text = doc.text;
+          const ansCount = (text.match(/【答案】/g) || []).length;
+          const score = ansCount * 100000 + text.length;
+          if (!best || score > best.score) {
+            best = { score, text, images: doc.images, hasAnswers: ansCount > 0, count: docxEntries.length };
+          }
+        } catch (e) { /* skip broken entry */ }
+      }
+      if (!best) throw new Error('压缩包里的 Word 文件无法读取');
+      return {
+        text: best.text,
+        images: best.images,
+        sourceName: filename + (best.count > 1 ? (best.hasAnswers ? '（自动选用解析版）' : '（自动选用正文）') : '')
+      };
+    }
+    throw new Error('压缩包里没有找到 .docx 试卷文件（在线演示模式暂不支持压缩包内 .pdf）');
+  }
+  throw new Error('不支持的文件格式，请上传 .docx、.zip 或 .txt 试卷文件');
+}
+
+async function importPaperToKeyModal(file) {
+  if (!file) return;
+  const lower = String(file.name || '').toLowerCase();
+  setKeyImportBanner(`正在解析「${esc(file.name)}」…`);
+  try {
+    let text = '';
+    let images = null;
+    let sourceLabel = file.name;
+    if (lower.endsWith('.txt') || lower.endsWith('.md')) {
+      text = await file.text();
+    } else if (serverAPI()) {
+      let parsedByServer = false;
+      try {
+        const data = await fileToDataURL(file);
+        const r = await fetch(apiURL('/api/exam/parse-file'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ filename: file.name, data })
+        });
+        const d = await r.json().catch(() => ({}));
+        if (r.ok && d.ok) {
+          text = d.text || '';
+          images = d.images || null;
+          sourceLabel = d.sourceName || file.name;
+          parsedByServer = true;
+        } else if (r.status !== 404) {
+          throw new Error(d.message || '试卷文件解析失败');
+        }
+      } catch (serverErr) {
+        if (lower.endsWith('.pdf')) throw serverErr;
+      }
+      if (!parsedByServer) {
+        const localRes = await extractPaperFileBrowser(file);
+        text = localRes.text || '';
+        images = localRes.images || null;
+        sourceLabel = localRes.sourceName || file.name;
+      }
+    } else {
+      const localRes = await extractPaperFileBrowser(file);
+      text = localRes.text || '';
+      images = localRes.images || null;
+      sourceLabel = localRes.sourceName || file.name;
+    }
+    const expAsFillEl = $('#keyExpAsFill');
+    const expAsFill = expAsFillEl ? !!expAsFillEl.checked : true;
+    const parsed = parsePaperTextToKey(text, { filename: file.name, expAsFill, images });
+    const wrap = $('#keyRows');
+    if (!wrap) return;
+    const csEl = $('#keyChoiceScore');
+    if (csEl) csEl.value = parsed.choiceScore;
+    wrap.innerHTML = parsed.key.map((k) => keyRowHtml(k)).join('');
+    renumberKeyRows();
+    scheduleKeyPreview();
+    const parts = [];
+    if (parsed.counts.choice) parts.push(`选择 ${parsed.counts.choice}`);
+    if (parsed.counts.fill) parts.push(`填空 ${parsed.counts.fill}`);
+    if (parsed.counts.experiment) parts.push(`实验/作图 ${parsed.counts.experiment}`);
+    if (parsed.counts.calc) parts.push(`计算 ${parsed.counts.calc}`);
+    const imgTip = parsed.drawImageCount > 0 ? ` · 已自动嵌入 <b>${parsed.drawImageCount}</b> 张作图底图` : '';
+    const missing = parsed.total - parsed.answered;
+    const tip = missing > 0
+      ? ` · <b>${missing} 题暂缺答案</b>，可点下方「AI 补全答案/要点」一键补齐`
+      : ' · 所有题目答案已自动填入，核对后点「保存答案卡」即可';
+    setKeyImportBanner(`已从 <b>${esc(sourceLabel)}</b> 解析 <b>${parsed.total} 题</b>（${parts.join(' · ')}）${imgTip}${tip}`, missing > 0 ? 'warn' : 'ok');
+    toast(`已解析 ${parsed.total} 道题${parsed.drawImageCount > 0 ? `（含 ${parsed.drawImageCount} 张作图底图）` : ''}，请核对后保存`);
+  } catch (err) {
+    setKeyImportBanner(esc(err.message || '解析失败'), 'err');
+    toast(err.message || '解析失败');
+  }
+}
+
+async function aiCompleteExamKey() {
+  const e = currentExam(); if (!e) return;
+  if (!AI_CFG.configured) { toast('先在「设置 → AI 接口」配置 AI，再使用一键补全'); return; }
+  const rowEls = $$('#keyRows .key-row');
+  if (!rowEls.length) { toast('答案卡里还没有题目'); return; }
+  const items = rowEls.map((row, idx) => {
+    const type = qTypeDef(row.querySelector('[data-key-type]').value).k;
+    const score = +row.querySelector('[data-key-score]').value || 2;
+    const answer = String(row.querySelector('[data-key-answer]').value || '').trim();
+    const blanks = type === 'fill' ? fillBlanksFromText(row.querySelector('[data-key-blanks]')?.value || '1') : 1;
+    const stem = row.dataset.stem || '';
+    const kp = row.dataset.kp || '';
+    return { idx, no: idx + 1, type, score, answer, blanks, stem, kp, row };
+  });
+  const need = items.filter((it) => it.stem && (!it.answer.replace(/\|/g, '').trim() || !it.kp || (it.type === 'calc' && it.answer.length > 140)));
+  if (!need.length) {
+    toast('当前没有带原题干的缺失项可补全（请先导入试卷文件）');
+    return;
+  }
+  const btn = $('[data-act="exam-key-ai-fill"]');
+  if (btn) { btn.disabled = true; btn.textContent = 'AI 补全中…'; }
+  setKeyImportBanner(`正在调用 AI 补全 ${need.length} 道题的缺失答案、评分要点与知识点…`);
+  try {
+    const listText = need.map((it) => {
+      const extra = it.type === 'fill' ? `（填空题，共 ${it.blanks} 空，请按空顺序返回数组 blanks）` : `（${qTypeDef(it.type).label}，满分 ${it.score} 分）`;
+      return `第 ${it.no} 题${extra}：\n题干：${it.stem}${it.answer ? `\n已有答案草稿：${it.answer}` : ''}`;
+    }).join('\n\n');
+    const prompt = `你是一位中学${e.subject || S.settings.subject || '物理'}老师。请根据下面试卷题目，补全缺失的标准答案/精简评分要点，并为每道题标注简短的知识点（4-12字）。
+只返回一个 JSON 对象，不要解释、不要 Markdown：
+{"items":[{"no":13,"blanks":["反射","小"],"kp":"凸透镜放大镜原理"},{"no":18,"answer":"按图给分：平行主光轴光线经凹透镜发散，反向延长线过焦点；过光心光线方向不变","kp":"凹透镜三条特殊光线"}]}
+规则：
+- 选择题给 "answer"（如 "A"）。
+- 填空题给 "blanks" 数组，长度必须严格等于题干标注的空数。
+- 实验题/计算题给精简的 "answer"（分步采分要点，不超过 120 字）。
+- 每道题都给简短 "kp"（知识点）。
+
+题目列表：
+${listText}`;
+    const r = await fetch(apiURL('/api/ai/text'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt })
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.ok) throw new Error(d.message || 'AI 补全失败');
+    let s = String(d.text || '').trim().replace(/```(?:json)?/gi, '').replace(/```/g, '').trim();
+    const a = s.indexOf('{'), b = s.lastIndexOf('}');
+    if (a < 0 || b <= a) throw new Error('AI 返回格式不是 JSON');
+    const parsed = JSON.parse(s.slice(a, b + 1));
+    const arr = Array.isArray(parsed.items) ? parsed.items : [];
+    let updated = 0;
+    need.forEach((it) => {
+      const hit = arr.find((x) => +x.no === it.no);
+      if (!hit) return;
+      const ansEl = it.row.querySelector('[data-key-answer]');
+      if (it.type === 'fill' && Array.isArray(hit.blanks) && hit.blanks.length === it.blanks && !it.answer.replace(/\|/g, '').trim()) {
+        if (ansEl) {
+          ansEl.value = hit.blanks.map((x) => String(x || '').trim()).join('|');
+          const prev = it.row.querySelector('[data-key-preview]');
+          const blanksRaw = it.row.querySelector('[data-key-blanks]')?.value || String(it.blanks);
+          if (prev) prev.innerHTML = fillPreviewHtml(ansEl.value, blanksRaw);
+        }
+        updated++;
+      } else if (hit.answer && (!it.answer.trim() || (it.type === 'calc' && it.answer.length > 140))) {
+        if (ansEl) ansEl.value = String(hit.answer).trim().slice(0, 500);
+        updated++;
+      }
+      if (hit.kp) it.row.dataset.kp = String(hit.kp).trim().slice(0, 40);
+    });
+    setKeyImportBanner(`AI 补全完成：已更新 <b>${updated}</b> 道题的答案/评分要点与知识点，请核对后点「保存答案卡」`, 'ok');
+    toast(`AI 已补全 ${updated} 道题`);
+  } catch (err) {
+    setKeyImportBanner(esc(err.message || 'AI 补全失败'), 'err');
+    toast(err.message || 'AI 补全失败');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'AI 补全答案/要点'; }
+  }
+}
+
+const BUILTIN_KEY_TEMPLATES = [
+  {
+    id: 'tpl_quiz', name: '物理周测小卷（10选+4填+1实验空）', choiceScore: 2,
+    key: [
+      ...Array.from({ length: 10 }, (_, i) => ({ no: i + 1, type: 'choice', score: 2, answer: '' })),
+      ...Array.from({ length: 4 }, (_, i) => ({ no: 11 + i, type: 'fill', score: 2, blanks: 2, blankAnswers: ['', ''], blankScores: [1, 1] })),
+      { no: 15, type: 'fill', score: 4, blanks: 4, blankAnswers: ['', '', '', ''], blankScores: [1, 1, 1, 1], widthMode: 'full' }
+    ]
+  },
+  {
+    id: 'tpl_unit', name: '单元检测（12选+5填+2实验空+1计算）', choiceScore: 2,
+    key: [
+      ...Array.from({ length: 12 }, (_, i) => ({ no: i + 1, type: 'choice', score: 2, answer: '' })),
+      ...Array.from({ length: 5 }, (_, i) => ({ no: 13 + i, type: 'fill', score: 2, blanks: 2, blankAnswers: ['', ''], blankScores: [1, 1] })),
+      { no: 18, type: 'fill', score: 5, blanks: 5, blankAnswers: ['', '', '', '', ''], blankScores: [1, 1, 1, 1, 1], widthMode: 'full' },
+      { no: 19, type: 'fill', score: 5, blanks: 5, blankAnswers: ['', '', '', '', ''], blankScores: [1, 1, 1, 1, 1], widthMode: 'full' },
+      { no: 20, type: 'calc', score: 8, answer: '' }
+    ]
+  },
+  {
+    id: 'tpl_final', name: '期中期末卷（20选+8填+4实验空+2计算）', choiceScore: 2,
+    key: [
+      ...Array.from({ length: 20 }, (_, i) => ({ no: i + 1, type: 'choice', score: 2, answer: '' })),
+      ...Array.from({ length: 8 }, (_, i) => ({ no: 21 + i, type: 'fill', score: 2, blanks: 2, blankAnswers: ['', ''], blankScores: [1, 1] })),
+      ...Array.from({ length: 4 }, (_, i) => ({ no: 29 + i, type: 'fill', score: 5, blanks: 5, blankAnswers: ['', '', '', '', ''], blankScores: [1, 1, 1, 1, 1], widthMode: 'full' })),
+      { no: 33, type: 'calc', score: 8, answer: '' },
+      { no: 34, type: 'calc', score: 8, answer: '' }
+    ]
+  }
+];
+let _keyPreviewTimer = null;
+const _keyImgStore = new Map();
+let _keyImgSeq = 0;
+let _keyDrawPickRow = null;
+function keyImgPut(dataUrl) {
+  if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) return '';
+  const id = 'ki_' + (++_keyImgSeq);
+  _keyImgStore.set(id, dataUrl);
+  return id;
+}
+function keyImgGet(id) {
+  return (id && _keyImgStore.get(id)) || '';
+}
+function keyDrawBarHtml(imgId) {
+  const src = keyImgGet(imgId);
+  if (src) {
+    return `<img class="key-draw-thumb" src="${src}" alt="作图底图"><span class="key-draw-meta">已嵌作图底图（打印时自动印在作图框内）</span><button class="btn btn-light btn-sm" type="button" data-act="key-draw-pick">更换</button><button class="btn btn-light btn-sm" type="button" data-act="key-draw-clear">移除</button>`;
+  }
+  return `<button class="btn btn-light btn-sm" type="button" data-act="key-draw-pick">+ 嵌入作图底图</button><span class="key-draw-meta">可贴入光路图 / 受力图 / 电路图，打印在答题卡框内</span>`;
+}
+function compressDrawImageFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('图片读取失败'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('不支持的图片格式'));
+      img.onload = () => {
+        const maxW = 720, maxH = 480;
+        const scale = Math.min(1, maxW / (img.naturalWidth || 1), maxH / (img.naturalHeight || 1));
+        const cw = Math.max(1, Math.round(img.naturalWidth * scale));
+        const ch = Math.max(1, Math.round(img.naturalHeight * scale));
+        const cv = document.createElement('canvas');
+        cv.width = cw; cv.height = ch;
+        const ctx = cv.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, cw, ch);
+        ctx.drawImage(img, 0, 0, cw, ch);
+        let out = cv.toDataURL('image/png');
+        if (out.length > 260000) out = cv.toDataURL('image/jpeg', 0.86);
+        resolve(out);
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+function readKeyRowsDraft() {
+  const e = currentExam() || { id: 'draft', name: '考试', choiceScore: 2 };
+  const choiceScore = clamp(roundHalf(+($('#keyChoiceScore') ? $('#keyChoiceScore').value : e.choiceScore) || 2), 0.5, 100);
+  const key = $$('#keyRows .key-row').map((row, i) => {
+    const type = qTypeDef(row.querySelector('[data-key-type]')?.value).k;
+    const rawScore = clamp(roundHalf(+(row.querySelector('[data-key-score]')?.value) || choiceScore), 0.5, 100);
+    const answer = String(row.querySelector('[data-key-answer]')?.value || '').trim().slice(0, 500);
+    if (type === 'choice') return { no: i + 1, type, score: choiceScore, answer };
+    if (type === 'fill') {
+      const rawBlanks = String(row.querySelector('[data-key-blanks]')?.value || '1').trim();
+      let parts = null, blanks = 1;
+      if (rawBlanks.includes(',')) {
+        let left = 15; parts = [];
+        rawBlanks.split(',').forEach((x) => {
+          if (left <= 0) return;
+          const n = Math.min(left, clamp(Math.round(+x || 1), 1, 15));
+          parts.push({ blanks: n }); left -= n;
+        });
+        blanks = parts.reduce((a, p) => a + p.blanks, 0) || 1;
+      } else {
+        blanks = clamp(Math.round(+rawBlanks || 1), 1, 15);
+      }
+      const scoresEl = row.querySelector('[data-key-blank-scores]');
+      let scores = String(scoresEl ? scoresEl.value : '').split(/[|｜]/).map((x) => r1(+x || 0)).filter((x) => x > 0);
+      if (scores.length !== blanks) scores = splitScore(rawScore, blanks);
+      const total = r1(scores.reduce((a, x) => a + x, 0));
+      const out = { no: i + 1, type, score: total, answer, blanks, blankScores: scores };
+      const wEl = row.querySelector('[data-key-fill-width]');
+      if (wEl && wEl.value === 'full') out.widthMode = 'full';
+      if (parts) out.parts = parts;
+      return out;
+    }
+    const out = { no: i + 1, type, score: rawScore, answer };
+    const drawImage = keyImgGet(row.dataset.imgId);
+    if (drawImage) out.drawImage = drawImage;
+    return out;
+  });
+  return { id: e.id || 'draft', name: e.name || '考试', choiceScore, key };
+}
+function renderKeyCardPreview() {
+  const host = $('#keyCardPreview');
+  const meta = $('#keyCardMeta');
+  if (!host || !window.ExamCard || typeof ExamCard.layout !== 'function') return;
+  const draft = readKeyRowsDraft();
+  const fullScore = r1(draft.key.reduce((a, k) => a + (+k.score || 0), 0));
+  const layout = ExamCard.layout(draft);
+  const cCount = layout.choice.length, fCount = layout.fill.length, bCount = layout.big.length;
+  const lastP = layout.pages[layout.pages.length - 1];
+  const tailWarn = layout.pages.length > 1 && lastP && (lastP.choice.length + lastP.fills.length + lastP.bigs.length) <= 2
+    ? ' · <span style="color:#b45309">末页仅剩少量尾巴，可微调半栏/通栏省一页</span>' : '';
+  if (meta) {
+    meta.innerHTML = `共 <b>${layout.pages.length}</b> 页 · 满分 <b>${fullScore}</b> 分（选 ${cCount} · 填/实验空 ${fCount} · 大题 ${bCount}）${tailWarn}`;
+  }
+  host.innerHTML = '';
+  const className = (S.settings && S.settings.className) || '';
+  const renderAll = () => {
+    layout.pages.forEach((page) => {
+      const box = document.createElement('div');
+      box.className = 'key-pv-page';
+      const cv = document.createElement('canvas');
+      cv.width = 1240; cv.height = 1754;
+      const ctx = cv.getContext('2d');
+      if (ctx) ExamCard.renderPage(ctx, layout, page, null, 0, 1, className);
+      box.appendChild(cv);
+      const cap = document.createElement('div');
+      cap.className = 'key-pv-cap';
+      cap.textContent = `第 ${page.pageNo} / ${page.total} 页`;
+      box.appendChild(cap);
+      host.appendChild(box);
+    });
+  };
+  const waits = [];
+  if (ExamCard.markerReady && typeof ExamCard.markerReady.then === 'function') waits.push(ExamCard.markerReady);
+  if (typeof ExamCard.preloadImages === 'function') waits.push(ExamCard.preloadImages(layout));
+  if (waits.length) Promise.all(waits).then(renderAll);
+  else renderAll();
+}
+function scheduleKeyPreview() {
+  clearTimeout(_keyPreviewTimer);
+  _keyPreviewTimer = setTimeout(renderKeyCardPreview, 160);
+}
+function keyApplyTemplate(tpl) {
+  if (!tpl || !Array.isArray(tpl.key) || !tpl.key.length) return;
+  const wrap = $('#keyRows'); if (!wrap) return;
+  const csEl = $('#keyChoiceScore');
+  if (csEl && tpl.choiceScore) csEl.value = tpl.choiceScore;
+  wrap.innerHTML = tpl.key.map((k) => keyRowHtml(k)).join('');
+  renumberKeyRows();
+  scheduleKeyPreview();
+  toast(`已载入模板：${tpl.name}（${tpl.key.length} 题）`);
+}
+function keyQuickAddBlock(kind) {
+  const wrap = $('#keyRows'); if (!wrap) return;
+  const cs = clamp(roundHalf(+($('#keyChoiceScore')?.value) || 2), 0.5, 100);
+  if (kind === 'choice') {
+    const raw = String($('#qbChoiceAns')?.value || '').toUpperCase().replace(/[^A-F]/g, '');
+    const count = raw.length || clamp(Math.round(+($('#qbChoiceCnt')?.value) || 5), 1, 50);
+    const arr = Array.from({ length: count }, (_, i) => ({ type: 'choice', score: cs, answer: raw[i] || '' }));
+    wrap.insertAdjacentHTML('beforeend', arr.map((k) => keyRowHtml(k)).join(''));
+    if ($('#qbChoiceAns')) $('#qbChoiceAns').value = '';
+    renumberKeyRows(); scheduleKeyPreview();
+    toast(`已批量添加 ${count} 道选择题`);
+    return;
+  }
+  if (kind === 'fill') {
+    const count = clamp(Math.round(+($('#qbFillCnt')?.value) || 3), 1, 20);
+    const blanks = clamp(Math.round(+($('#qbFillBlanks')?.value) || 2), 1, 15);
+    const perB = clamp(roundHalf(+($('#qbFillPer')?.value) || 1), 0.5, 20);
+    const widthMode = $('#qbFillWidth')?.value === 'full' ? 'full' : 'half';
+    const arr = Array.from({ length: count }, () => ({
+      type: 'fill', score: r1(blanks * perB), blanks,
+      blankAnswers: Array(blanks).fill(''), blankScores: Array(blanks).fill(perB),
+      widthMode: widthMode === 'full' ? 'full' : undefined
+    }));
+    wrap.insertAdjacentHTML('beforeend', arr.map((k) => keyRowHtml(k)).join(''));
+    renumberKeyRows(); scheduleKeyPreview();
+    toast(`已批量添加 ${count} 道填空/实验空（每题 ${blanks} 空）`);
+    return;
+  }
+  if (kind === 'calc') {
+    const count = clamp(Math.round(+($('#qbCalcCnt')?.value) || 2), 1, 10);
+    const sc = clamp(roundHalf(+($('#qbCalcScore')?.value) || 8), 0.5, 50);
+    const arr = Array.from({ length: count }, () => ({ type: 'calc', score: sc, answer: '' }));
+    wrap.insertAdjacentHTML('beforeend', arr.map((k) => keyRowHtml(k)).join(''));
+    renumberKeyRows(); scheduleKeyPreview();
+    toast(`已批量添加 ${count} 道计算题`);
+  }
+}
+function saveCurrentKeyAsTemplate() {
+  const draft = readKeyRowsDraft();
+  if (!draft.key.length) { toast('当前没有题目可存为模板'); return; }
+  const name = typeof prompt === 'function' ? prompt('给这套答题卡模板起个名字：', `${draft.name}结构（${draft.key.length}题）`) : '';
+  if (!name || !name.trim()) return;
+  const list = Array.isArray(S.settings.keyTemplates) ? S.settings.keyTemplates : (S.settings.keyTemplates = []);
+  const cleanKey = draft.key.map((k) => {
+    const o = Object.assign({}, k, { answer: '' });
+    if (o.type === 'fill') o.blankAnswers = Array(o.blanks || 1).fill('');
+    return o;
+  });
+  list.unshift({ id: uid('kt'), name: name.trim().slice(0, 30), choiceScore: draft.choiceScore, key: cleanKey });
+  if (list.length > 12) list.length = 12;
+  save();
+  const sel = $('#keyTplSel');
+  if (sel) sel.innerHTML = keyTemplateOptionsHtml();
+  toast(`已保存模板「${name.trim()}」`);
+}
+function keyTemplateOptionsHtml() {
+  const my = Array.isArray(S.settings.keyTemplates) ? S.settings.keyTemplates : [];
+  const prevExams = (S.exams || []).filter((x) => x && x.id !== UI.examId && (x.key || []).length).slice(0, 5);
+  return `<option value="">套用模板 / 复用历史结构…</option>`
+    + `<optgroup label="内置物理模板">${BUILTIN_KEY_TEMPLATES.map((t) => `<option value="b:${t.id}">${esc(t.name)}</option>`).join('')}</optgroup>`
+    + (my.length ? `<optgroup label="我的模板">${my.map((t) => `<option value="u:${t.id}">${esc(t.name)}</option>`).join('')}</optgroup>` : '')
+    + (prevExams.length ? `<optgroup label="复用历史考试结构">${prevExams.map((x) => `<option value="e:${x.id}">${esc(x.name)}（${x.key.length}题）</option>`).join('')}</optgroup>` : '');
+}
+
 function openExamKey() {
   const e = currentExam(); if (!e) return;
   const firstChoice = (e.key || []).find((k) => k.type === 'choice');
   if (!e.choiceScore) e.choiceScore = (firstChoice && +firstChoice.score) || 2;
   const rows = (e.key.length ? e.key : [{ no: 1, type: 'choice', score: e.choiceScore, answer: '' }]).map((k) => keyRowHtml(k)).join('');
   modal(`<div class="modal-head"><h2>${esc(e.name)} · 答案卡</h2><button class="x" data-close>${I.x}</button></div>
-    <div class="modal-body">
-      <div class="field" style="max-width:240px"><label>选择题统一分值</label><input class="inp" id="keyChoiceScore" type="number" min="0.5" max="100" step="0.5" value="${e.choiceScore || 2}"></div>
-      <div class="key-head"><span>题号</span><span>题型</span><span>满分</span><span>标准答案 / 评分要点</span><span></span></div>
-      <div id="keyRows">${rows}</div>
-      <div class="panel-row" style="margin-top:10px"><button class="btn btn-dark btn-sm" data-act="exam-key-scan">扫描答案卡生成</button><button class="btn btn-light btn-sm" data-act="key-add">${I.plus}添加一题</button><span class="grow"></span><span class="muted" style="font-size:11.5px">修改后保存，客观题会按学生已录答案重新判分</span></div>
-      <div class="hw-hint">选择题分值统一用上面的设置。填空题：空数填 1 表示整题 1 个空；要分小题就填 1,2,1（第 1 小题 1 空、第 2 小题 2 空、第 3 小题 1 空）。答案按空用 | 分隔，如 10.0|投影仪|65。同一空有多个可接受答案，用；隔开，如 不能|能；成像稳定|清洁无污染（学生写其中任意一个都算对）。实验题和计算题这里写评分要点，学生得分在成绩表里直接填。</div>
+    <div class="modal-body key-modal-split">
+      <div class="key-modal-left">
+        <div class="panel-row" style="margin-bottom:8px;gap:8px;flex-wrap:wrap">
+          <div class="field" style="max-width:130px;margin:0"><label>选择题每题分</label><input class="inp" id="keyChoiceScore" type="number" min="0.5" max="100" step="0.5" value="${e.choiceScore || 2}"></div>
+          <select class="sel" id="keyTplSel" style="max-width:210px;height:34px">${keyTemplateOptionsHtml()}</select>
+          <button class="btn btn-light btn-sm" data-act="key-tpl-save" title="将当前题型结构存为模板，下次一键套用">存为模板</button>
+          <span class="grow"></span>
+          <input type="file" id="keyPaperFile" accept=".zip,.docx,.pdf,.txt" style="display:none">
+          <input type="file" id="keyDrawImgFile" accept="image/*" style="display:none">
+          <button class="btn btn-dark btn-sm" data-act="exam-key-import">导入试卷 (ZIP/DOCX/PDF)</button>
+          <button class="btn btn-light btn-sm" data-act="exam-key-ai-fill" title="根据已导入的原题干，用 AI 自动补全缺失答案、评分要点和知识点">AI 补全</button>
+        </div>
+        <div class="panel-row" style="margin-bottom:8px;gap:10px;flex-wrap:wrap;font-size:12px">
+          <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--ink2)"><input type="checkbox" id="keyExpAsFill" checked> 填空式实验题归为按空自动判分（物理全自动改卷）</label>
+          <span class="grow"></span>
+          <button class="btn btn-light btn-sm" data-act="key-qb-toggle">大题块快速添加 ▾</button>
+        </div>
+        <div id="keyQuickBox" class="key-qb-box hide">
+          <div class="key-qb-row">
+            <b>选择题</b>
+            <input class="inp" id="qbChoiceAns" placeholder="连敲答案如 ACBDABCD（留空按题数生成）" style="flex:1;min-width:170px">
+            <input class="inp" id="qbChoiceCnt" type="number" min="1" max="50" value="10" style="width:62px" title="题数">
+            <button class="btn btn-dark btn-sm" data-act="key-qb-add" data-kind="choice">+ 批量加</button>
+          </div>
+          <div class="key-qb-row">
+            <b>填空/实验空</b>
+            <input class="inp" id="qbFillCnt" type="number" min="1" max="20" value="4" style="width:58px" title="题数"><span class="muted">题 ×</span>
+            <input class="inp" id="qbFillBlanks" type="number" min="1" max="15" value="2" style="width:54px" title="每题空数"><span class="muted">空 ×</span>
+            <input class="inp" id="qbFillPer" type="number" min="0.5" max="20" step="0.5" value="1" style="width:58px" title="每空分值"><span class="muted">分</span>
+            <select class="sel" id="qbFillWidth" style="width:94px"><option value="half">半栏</option><option value="full">通栏加长</option></select>
+            <button class="btn btn-dark btn-sm" data-act="key-qb-add" data-kind="fill">+ 批量加</button>
+          </div>
+          <div class="key-qb-row">
+            <b>计算题</b>
+            <input class="inp" id="qbCalcCnt" type="number" min="1" max="10" value="2" style="width:58px"><span class="muted">题 × 每题</span>
+            <input class="inp" id="qbCalcScore" type="number" min="1" max="50" value="8" style="width:58px"><span class="muted">分</span>
+            <button class="btn btn-dark btn-sm" data-act="key-qb-add" data-kind="calc">+ 批量加</button>
+          </div>
+        </div>
+        <div id="keyImportInfo" class="key-import-banner hide"></div>
+        <div class="key-head"><span>题号</span><span>题型</span><span>满分</span><span>标准答案 / 评分要点</span><span></span></div>
+        <div id="keyRows">${rows}</div>
+        <div class="panel-row" style="margin-top:10px"><button class="btn btn-light btn-sm" data-act="exam-key-scan">扫描答案卡生成</button><button class="btn btn-light btn-sm" data-act="key-add">${I.plus}添加一题</button><span class="grow"></span><span class="muted" style="font-size:11.5px">修改后保存，客观题会按学生已录答案重新判分</span></div>
+      </div>
+      <div class="key-modal-right">
+        <div class="key-pv-head"><b>实时 A4 答题卡预览</b><div class="muted" id="keyCardMeta" style="font-size:11.5px;margin-top:2px"></div></div>
+        <div id="keyCardPreview" class="key-pv-list"></div>
+      </div>
     </div>
     <div class="modal-foot"><button class="btn btn-light" data-close>取消</button><button class="btn btn-dark" data-act="exam-key-save">保存答案卡</button></div>`, 'exam-key-modal');
   renumberKeyRows();
   bindKeyTypeEvents();
+  scheduleKeyPreview();
+  const pf = $('#keyPaperFile');
+  if (pf) pf.addEventListener('change', async () => {
+    const f = pf.files && pf.files[0];
+    pf.value = '';
+    if (f) await importPaperToKeyModal(f);
+  });
+  const df = $('#keyDrawImgFile');
+  if (df) df.addEventListener('change', async () => {
+    const f = df.files && df.files[0];
+    df.value = '';
+    const row = _keyDrawPickRow;
+    _keyDrawPickRow = null;
+    if (!f || !row) return;
+    try {
+      const dataUrl = await compressDrawImageFile(f);
+      const imgId = keyImgPut(dataUrl);
+      row.dataset.imgId = imgId;
+      const bar = row.querySelector('[data-key-draw-bar]');
+      if (bar) bar.innerHTML = keyDrawBarHtml(imgId);
+      scheduleKeyPreview();
+      toast('已嵌入作图底图');
+    } catch (err) {
+      toast(err.message || '图片处理失败');
+    }
+  });
+  const tplSel = $('#keyTplSel');
+  if (tplSel) tplSel.addEventListener('change', () => {
+    const v = tplSel.value; tplSel.value = '';
+    if (!v) return;
+    if (v.startsWith('b:')) keyApplyTemplate(BUILTIN_KEY_TEMPLATES.find((t) => t.id === v.slice(2)));
+    else if (v.startsWith('u:')) keyApplyTemplate((S.settings.keyTemplates || []).find((t) => t.id === v.slice(2)));
+    else if (v.startsWith('e:')) {
+      const ex = (S.exams || []).find((x) => x.id === v.slice(2));
+      if (ex) keyApplyTemplate({ name: ex.name, choiceScore: ex.choiceScore || 2, key: (ex.key || []).map((k) => Object.assign({}, k, { answer: '', blankAnswers: k.type === 'fill' ? Array(fillBlankCount(k)).fill('') : undefined })) });
+    }
+  });
+  const csEl = $('#keyChoiceScore');
+  if (csEl) csEl.addEventListener('input', scheduleKeyPreview);
 }
 function bindKeyTypeEvents() {
   const wrap = $('#keyRows');
@@ -4649,7 +7126,7 @@ function bindKeyTypeEvents() {
   wrap.dataset.keyTypeBound = '1';
   wrap.addEventListener('change', (ev) => {
     const sel = ev.target && ev.target.closest ? ev.target.closest('[data-key-type]') : null;
-    if (!sel) return;
+    if (!sel) { scheduleKeyPreview(); return; }
     const row = sel.closest('.key-row');
     if (!row) return;
     const type = qTypeDef(sel.value).k;
@@ -4660,7 +7137,10 @@ function bindKeyTypeEvents() {
     const k = {
       type,
       score: type === 'choice' ? (currentExam()?.choiceScore || 2) : (+scoreEl?.value || 2),
-      answer: answerEl ? answerEl.value : ''
+      answer: answerEl ? answerEl.value : '',
+      kp: row.dataset.kp || '',
+      stem: row.dataset.stem || '',
+      drawImage: (type === 'experiment' || type === 'calc') ? keyImgGet(row.dataset.imgId) : ''
     };
     if (type === 'fill') {
       const raw = String(blanksEl ? blanksEl.value : '1').trim();
@@ -4673,14 +7153,18 @@ function bindKeyTypeEvents() {
       }
       const sc = String(scoresEl ? scoresEl.value : '').split(/[|｜]/).map((x) => r1(+x || 0)).filter((x) => x > 0);
       if (sc.length) k.blankScores = sc;
+      const wEl = row.querySelector('[data-key-fill-width]');
+      if (wEl && wEl.value === 'full') k.widthMode = 'full';
     }
     row.outerHTML = keyRowHtml(k);
     renumberKeyRows();
+    scheduleKeyPreview();
   });
   if (!wrap.dataset.keyFillBound) {
     wrap.dataset.keyFillBound = '1';
     wrap.addEventListener('input', (ev) => {
       const t = ev.target;
+      if (t && t.matches && t.matches('[data-key-score],[data-key-blanks],[data-key-blank-scores]')) scheduleKeyPreview();
       if (!t || !t.matches || !t.matches('[data-key-answer],[data-key-blanks]')) return;
       const row = t.closest('.key-row');
       const prev = row && row.querySelector('[data-key-preview]');
@@ -4724,11 +7208,13 @@ function fillPreviewHtml(answer, blanksRaw) {
 }
 function keyRowHtml(k) {
   const isFill = k.type === 'fill';
+  const isBig = k.type === 'experiment' || k.type === 'calc';
   const parts = fillParts(k);
   const blanksText = parts ? parts.map((p) => p.blanks).join(',') : String(fillBlankCount(k));
   const answers = isFill ? fillBlankAnswers(k).join('|') : (k.answer || '');
   const blankScores = isFill && Array.isArray(k.blankScores) ? k.blankScores.join('|') : '';
-  return `<div class="key-row">
+  const imgId = isBig && k.drawImage ? keyImgPut(k.drawImage) : '';
+  return `<div class="key-row" data-kp="${esc(k.kp || '')}" data-stem="${esc(k.stem || '')}" data-img-id="${esc(imgId)}">
     <span class="key-no">1</span>
     <select class="sel" data-key-type>${Q_TYPES.map((t) => `<option value="${t.k}" ${k.type === t.k ? 'selected' : ''}>${t.label}</option>`).join('')}</select>
     <input class="inp" type="number" min="0.5" max="100" step="0.5" data-key-score value="${k.type === 'choice' ? (currentExam()?.choiceScore || 2) : (k.score || 2)}">
@@ -4737,8 +7223,10 @@ function keyRowHtml(k) {
       <div class="key-fill-extra${isFill ? '' : ' hide'}">
         <input class="inp" data-key-blanks value="${esc(blanksText)}" placeholder="1 或 1,2,1" title="空数或各小题空数">
         <input class="inp" data-key-blank-scores value="${esc(blankScores)}" placeholder="每空分值 2|2（留空=平均）">
+        <select class="sel key-fill-width" data-key-fill-width title="答题卡该题横线宽度（自动同步扫描坐标）"><option value="half" ${k.widthMode !== 'full' ? 'selected' : ''}>半栏</option><option value="full" ${k.widthMode === 'full' ? 'selected' : ''}>通栏加长</option></select>
       </div>
       ${isFill ? `<div class="key-fill-preview" data-key-preview>${fillPreviewHtml(answers, blanksText)}</div>` : ''}
+      ${isBig ? `<div class="key-draw-bar" data-key-draw-bar>${keyDrawBarHtml(imgId)}</div>` : ''}
     </div>
     <button class="key-x" data-act="key-del" title="删除这一题">${I.x}</button>
   </div>`;
@@ -4752,9 +7240,12 @@ function saveExamKey() {
     const type = qTypeDef(row.querySelector('[data-key-type]').value).k;
     const rawScore = clamp(roundHalf(+row.querySelector('[data-key-score]').value || choiceScore), 0.5, 100);
     let answer = String(row.querySelector('[data-key-answer]').value || '').trim().slice(0, 500);
-    const kp = e.key[i] ? e.key[i].kp : '';
+    const kp = String(row.dataset.kp || (e.key[i] ? e.key[i].kp : '') || '').trim().slice(0, 40);
+    const stem = String(row.dataset.stem || (e.key[i] ? e.key[i].stem : '') || '').trim().slice(0, 600);
     if (type === 'choice') {
-      return { no: i + 1, type, score: choiceScore, answer, kp };
+      const out = { no: i + 1, type, score: choiceScore, answer, kp };
+      if (stem) out.stem = stem;
+      return out;
     }
     if (type === 'fill') {
       const blanksEl = row.querySelector('[data-key-blanks]');
@@ -4790,10 +7281,17 @@ function saveExamKey() {
       if (scores.length !== blanks) scores = splitScore(rawScore, blanks);
       const total = r1(scores.reduce((a, x) => a + x, 0));
       const out = { no: i + 1, type, score: total, answer: answers.join('|'), blanks, blankAnswers: answers, blankScores: scores, kp };
+      const wEl = row.querySelector('[data-key-fill-width]');
+      if (wEl && wEl.value === 'full') out.widthMode = 'full';
       if (parts) out.parts = parts;
+      if (stem) out.stem = stem;
       return out;
     }
-    return { no: i + 1, type, score: rawScore, answer, kp };
+    const out = { no: i + 1, type, score: rawScore, answer, kp };
+    if (stem) out.stem = stem;
+    const drawImage = keyImgGet(row.dataset.imgId);
+    if (drawImage) out.drawImage = drawImage;
+    return out;
   });
   if (keyError) { toast(keyError); return; }
   if (!rows.length) { toast('答案卡至少保留一道题'); return; }
@@ -5008,10 +7506,12 @@ function openAIGrade(examId, back) {
   UI.aiError = '';
   UI.aiImages = [];
   UI.aiRunning = false;
+  if (!serverAPI()) UI.aiMode = 'copy';
   UI.page = 'ai';
   render();
 }
 function serverAPI() {
+  if (isStaticHost() || SYNC.staticOnly) return false;
   return location.protocol === 'http:' || location.protocol === 'https:' || !!AI_CFG.available;
 }
 function aiSettingsPanelHtml() {
@@ -5385,14 +7885,19 @@ function aiStep(dir) {
    ========================================================= */
 function render() {
   const app = $('#app');
+  const isNarrow = window.innerWidth <= 600;
   app.classList.toggle('with-rail', UI.page === 'class');
-  renderSide();
+  app.classList.toggle('review-mode', UI.page === 'review');
+  if (!isNarrow && UI.page !== 'review') renderSide();
   renderTabs();
-  if (UI.page === 'class') { renderClass(); renderRail(); }
+  if (UI.page === 'class') { renderClass(); if (!isNarrow) renderRail(); }
   else if (UI.page === 'quick') { renderQuick(); }
   else if (UI.page === 'timetable') { renderTimetable(); }
   else if (UI.page === 'students') { renderStudents(); }
   else if (UI.page === 'exams') { renderExams(); }
+  else if (UI.page === 'analysis') { renderAnalysis(); }
+  else if (UI.page === 'review') { renderReview(); }
+  else if (UI.page === 'retest') { renderRetest(); }
   else if (UI.page === 'scan') { renderScan(); }
   else if (UI.page === 'ai') { renderAIGrade(); }
   else { renderSettings(); }
@@ -5406,7 +7911,8 @@ const NAV_PAGES = [
 function renderSide() {
   const nav = $('#nav');
   if (!nav) return;
-  nav.innerHTML = NAV_PAGES.map(([id, label, icon]) => `<button class="${UI.page === id ? 'on' : ''}" data-act="nav" data-page="${id}">${icon}<span class="lbl">${label}</span>${id === 'students' ? `<span class="cnt">${S.students.length}</span>` : ''}</button>`).join('');
+  const activeNav = ['analysis', 'review', 'retest', 'scan', 'ai'].includes(UI.page) ? 'exams' : UI.page;
+  nav.innerHTML = NAV_PAGES.map(([id, label, icon]) => `<button class="${activeNav === id ? 'on' : ''}" data-act="nav" data-page="${id}">${icon}<span class="lbl">${label}</span>${id === 'students' ? `<span class="cnt">${S.students.length}</span>` : ''}</button>`).join('');
   const t = { name: S.settings.teacherName, gender: S.settings.teacherGender, id: 'teacher' };
   $('#me').innerHTML = avatar(t, 30, '#e9e9e6') + `<div class="me-text"><div class="me-name">${esc(S.settings.teacherName)}</div><div class="me-sub">班主任 · ${esc(S.settings.subject)}</div></div><button class="gear" data-act="nav" data-page="settings" title="设置">${I.gear}</button>`;
 }
@@ -5432,9 +7938,7 @@ function onSeatClick(seat) {
   }
   const st = studentById(sid); if (!st) return;
   if (Cls.mode === 'daily') openProfile(sid);
-  else if (Cls.mode === 'attendance') cycleAttendance(sid);
   else if (Cls.mode === 'points') openPoints(seat, sid);
-  else if (Cls.mode === 'homework') cycleHomework(sid);
   else if (Cls.mode === 'seat') pickSeat(key, sid);
 }
 function cycleAttendance(sid) {
@@ -5641,7 +8145,7 @@ function groupDragPlan(sid, destKey) {
   if (!from || !destKey || from === destKey) return null;
   const a = seatPos(from), b = seatPos(destKey);
   const dr = b.r - a.r, dc = b.c - a.c;
-  const L = layout(), cols = L.pairs * 2;
+  const L = layout(), cols = L.cols;
   const keys = groupSeatKeys(sid);
   const map = new Map();
   let bad = false;
@@ -5694,7 +8198,7 @@ function fillUnseated() {
   const L = layout();
   let n = 0;
   for (let r = 0; r < L.rows && pool.length; r++) {
-    for (let c = 0; c < L.pairs * 2 && pool.length; c++) {
+    for (let c = 0; c < L.cols && pool.length; c++) {
       const k = r + '-' + c;
       if (!S.seats[k]) { S.seats[k] = pool.shift().id; n++; }
     }
@@ -5707,10 +8211,10 @@ function printSeats() {
   let rows = '';
   for (let r = 0; r < L.rows; r++) {
     rows += '<tr>';
-    for (let c = 0; c < L.pairs * 2; c++) {
+    for (let c = 0; c < L.cols; c++) {
       const st = studentAt(r + '-' + c);
       rows += `<td>${st ? esc(st.name) : ''}</td>`;
-      if (c < L.pairs * 2 - 1 && c % 2 === 1) rows += '<td class="gap"></td>';
+      if (c < L.cols - 1 && (c + 1) % L.groupCols === 0) rows += '<td class="gap"></td>';
     }
     rows += '</tr>';
   }
@@ -5737,7 +8241,7 @@ function stopPick() {
   $$('.seat.spot').forEach((el) => el.classList.remove('spot'));
 }
 function randomPick() {
-  const pool = seatedStudents().filter((s) => attOf(s.id) !== 'leave' && attOf(s.id) !== 'absent');
+  const pool = seatedStudents();
   if (!pool.length) { toast(S.students.length ? '请先在排座模式安排座位' : '还没有学生'); return; }
   if (pickTimer) clearInterval(pickTimer);
   const recent = S.picks.slice(-3);
@@ -6296,13 +8800,6 @@ function openProfile(sid) {
       ${st.tags.length ? `<dt>标签</dt><dd>${st.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join(' ')}</dd>` : ''}
     </dl>
     ${extraRows.length ? `<div class="sec-title">档案</div><dl class="kv">${extraRows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>` : ''}
-    <div class="sec-title">今日考勤 <span class="grow"></span><span class="tag ${ATT_TONE[attOf(sid)]}">${ATT_LABEL[attOf(sid)]}</span></div>
-    <div class="panel-row">${['present', 'leave', 'absent', 'late'].map((k) => `<button class="btn btn-sm ${attOf(sid) === k ? 'btn-dark' : 'btn-light'}" data-act="att-set" data-sid="${sid}" data-status="${k}">${ATT_LABEL[k]}</button>`).join('')}</div>
-    <div class="sec-title">作业 <span class="grow"></span><span class="muted">未交 ${hwSum.missing} 次</span></div>
-    ${hwList.length ? `<div class="hw-mini-list">${hwList.map((h) => {
-      const def = hwStateDef(hwRecOf(h, sid).st);
-      return `<div class="hw-mini"><span class="tag ${def.tone}">${def.full}</span><span class="grow">${esc(h.title)}</span><span class="hw-date">${esc(h.due || '')}</span></div>`;
-    }).join('')}</div>` : '<div class="att-note">还没有作业记录</div>'}
     <div class="sec-title">成绩 <span class="grow"></span><span class="muted">${scoreAll.length} 次</span></div>
     ${scoreList.length ? `<div class="hw-mini-list">${scoreList.map((e) => {
       const r = examRecord(e, sid) || {};
@@ -6312,7 +8809,7 @@ function openProfile(sid) {
     <div class="panel-row" style="justify-content:flex-end;margin-top:6px"><button class="btn btn-light btn-sm" data-act="student-scores" data-sid="${sid}">查看成绩档案</button></div>
     <div class="sec-title">加分明细 <span class="grow"></span><b class="num">${fmtPts(total).replace('+', '')}</b> 分</div>
     <div class="point-sum"><span class="up">累计加分 +${pst.up}</span><span class="dn">累计扣分 ${pst.down}</span><span>共 ${pst.count} 条</span></div>
-    <div class="panel-row" style="flex-wrap:wrap;gap:6px">${REASONS.slice(0, 4).map((x) => `<button class="btn btn-sm btn-light" data-act="point-add" data-sid="${sid}" data-delta="${x.d}" data-reason="${esc(x.t)}">${esc(x.t)} ${fmtPts(x.d)}</button>`).join('')}</div>
+    <div class="panel-row" style="flex-wrap:wrap;gap:6px">${allReasons().slice(0, 4).map((x) => `<button class="btn btn-sm btn-light" data-act="point-add" data-sid="${sid}" data-delta="${x.d}" data-reason="${esc(x.t)}">${esc(x.t)} ${fmtPts(x.d)}</button>`).join('')}</div>
     <div class="log" style="margin-top:10px">${pts.length ? pts.map((p) => `<div class="log-item"><span class="d">${esc(p.date || '')}${timeOf(p.ts) ? ' ' + timeOf(p.ts) : ''}</span><span class="t">${esc(p.reason)}</span><span class="p ${(+p.delta || 0) > 0 ? 'up' : 'dn'}">${fmtPts(p.delta)}</span></div>`).join('') : '<div class="att-note">还没有积分记录</div>'}</div>
     <div class="panel-row" style="justify-content:flex-end;margin-top:8px"><button class="btn btn-light btn-sm" data-act="plog-open" data-sid="${sid}">查看全部明细${pst.count > pts.length ? `（${pst.count} 条）` : ''}</button></div>
     ${petDrawer(st)}
@@ -6440,7 +8937,7 @@ function removeStudent(sid) {
 }
 function firstEmptySeat() {
   const L = layout();
-  for (let r = 0; r < L.rows; r++) for (let c = 0; c < L.pairs * 2; c++) {
+  for (let r = 0; r < L.rows; r++) for (let c = 0; c < L.cols; c++) {
     const k = r + '-' + c;
     if (!S.seats[k]) return k;
   }
@@ -6531,7 +9028,7 @@ const RO_BLOCK = new Set([
   'sched-add', 'sched-del', 'board-open', 'board-add', 'board-del', 'board-import-late', 'board-clear',
   'plog-del-ask', 'plog-del',
   'hw-new', 'hw-save', 'hw-all', 'hw-del', 'hw-mark',
-  'exam-new', 'exam-create', 'exam-del', 'exam-clone', 'exam-clone-do', 'exam-key', 'exam-cards', 'scan-open', 'scan-back', 'scan-photo-pick', 'scan-camera', 'scan-photo-rm', 'scan-run', 'scan-ai', 'scan-apply', 'scan-qr', 'exam-key-scan', 'exam-key-save', 'key-add', 'key-del', 'exam-paste-do', 'ai-apply', 'ai-run', 'ai-cfg-save', 'ai-cfg-clear',
+  'exam-new', 'exam-create', 'exam-del', 'exam-clone', 'exam-clone-do', 'exam-key', 'exam-cards', 'scan-open', 'scan-back', 'scan-photo-pick', 'scan-camera', 'scan-photo-rm', 'scan-run', 'scan-ai', 'scan-ai-all', 'scan-ai-retry', 'scan-bind', 'scan-cluster-accept', 'scan-review-toggle', 'scan-apply', 'scan-qr', 'exam-key-scan', 'exam-key-import', 'exam-key-ai-fill', 'key-tpl-save', 'key-qb-toggle', 'key-qb-add', 'key-draw-pick', 'key-draw-clear', 'exam-key-save', 'key-add', 'key-del', 'exam-paste-do', 'ai-apply', 'ai-run', 'ai-cfg-save', 'ai-cfg-clear',
   'class-new', 'class-roster-import', 'class-stu-del', 'class-rename', 'class-del',
   'tt-import', 'tt-settings', 'tt-cell', 'tt-cell-save', 'tt-cell-clear',
   'tt-import-target', 'tt-import-tab', 'tt-import-preview', 'tt-import-back', 'tt-import-apply',
@@ -6566,6 +9063,111 @@ const ACTIONS = {
   'ex-class-none': (el) => { const box = $('#' + el.dataset.target); if (box) box.querySelectorAll('input').forEach((x) => { x.checked = false; }); },
   'exam-open': (el) => { UI.examId = el.dataset.id; UI.page = 'exams'; render(); },
   'exam-back': () => { UI.examId = null; renderExams(); },
+  'exam-analysis': (el) => { UI.examId = el.dataset.id; UI.page = 'analysis'; UI.analysisSort = 'rate'; UI.analysisOpen = null; render(); },
+  'analysis-back': () => { UI.page = 'exams'; UI.analysisOpen = null; render(); },
+  'retest-open': (el) => openRetest(el.dataset.id),
+  'review-open': (el) => openReview(el.dataset.id),
+  'review-back': () => {
+    if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
+    UI.page = 'exams'; render();
+  },
+  'review-sort': (el) => { UI.reviewSort = el.dataset.key === 'no' ? 'no' : 'rate'; UI.reviewIdx = 0; UI.reviewShowAns = false; renderReview(); },
+  'review-filter': (el) => { UI.reviewFilter = el.dataset.key || 'all'; UI.reviewIdx = 0; UI.reviewShowAns = false; renderReview(); },
+  'review-pick': (el) => { UI.reviewIdx = +el.dataset.idx || 0; UI.reviewShowAns = false; renderReview(); },
+  'review-prev': () => { if (UI.reviewIdx > 0) { UI.reviewIdx--; UI.reviewShowAns = false; renderReview(); } },
+  'review-next': () => {
+    const e = currentExam(); if (!e) return;
+    const { list } = reviewFilteredItems(e);
+    if (UI.reviewIdx < list.length - 1) { UI.reviewIdx++; UI.reviewShowAns = false; renderReview(); }
+  },
+  'review-toggle-ans': () => { UI.reviewShowAns = !UI.reviewShowAns; renderReview(); },
+  'review-toggle-who': () => { UI.reviewShowWho = !UI.reviewShowWho; renderReview(); },
+  'review-fs': () => {
+    if (document.fullscreenElement) { document.exitFullscreen && document.exitFullscreen().catch(() => {}); }
+    else if (document.documentElement.requestFullscreen) { document.documentElement.requestFullscreen().catch(() => {}); }
+    setTimeout(() => { if (UI.page === 'review') renderReview(); }, 180);
+  },
+  'review-sample-add': () => { const f = $('#rvSampleFile'); if (f) f.click(); },
+  'review-sample-del': (el) => {
+    const e = currentExam(); if (!e || !e.wrongSamples) return;
+    const no = el.dataset.no, idx = +el.dataset.idx;
+    if (Array.isArray(e.wrongSamples[no]) && idx >= 0) {
+      e.wrongSamples[no].splice(idx, 1);
+      if (!e.wrongSamples[no].length) delete e.wrongSamples[no];
+      e.updatedAt = Date.now(); save(); renderReview(); toast('已移除错答图');
+    }
+  },
+  'review-sample-zoom': (el) => {
+    const src = el.dataset.src; if (!src) return;
+    modal(`<div class="modal-head"><h2>匿名错答放大查看</h2><button class="x" data-close>${I.x}</button></div>
+      <div class="modal-body" style="text-align:center;background:#f8fafc"><img src="${src}" style="max-width:100%;max-height:74vh;border-radius:10px;border:1px solid var(--line);background:#fff"></div>
+      <div class="modal-foot"><button class="btn btn-dark" data-close>关闭</button></div>`, 'exam-modal');
+  },
+  'retest-back': () => { UI.page = 'exams'; render(); },
+  'retest-mode': (el) => { UI.retestMode = el.dataset.mode === 'student' ? 'student' : 'class'; renderRetest(); },
+  'retest-strategy': (el) => { UI.retestStrategy = retestStrategyDef(el.dataset.key).k; renderRetest(); },
+  'retest-mul': (el) => { UI.retestCountMul = clamp(+el.dataset.mul || 1, 1, 3); renderRetest(); },
+  'retest-pick': (el) => {
+    const e = retestExam(); if (!e) return;
+    const { items } = analysisQuestionStats(e);
+    const rule = el.dataset.rule;
+    if (rule === '30') UI.retestNos = items.filter((x) => x.rate >= 0.3).map((x) => +x.k.no);
+    else if (rule === '50') UI.retestNos = items.filter((x) => x.rate >= 0.5).map((x) => +x.k.no);
+    else if (rule === 'top5') UI.retestNos = items.filter((x) => x.lostCount > 0).sort((a, b) => b.rate - a.rate || (+a.k.no) - (+b.k.no)).slice(0, 5).map((x) => +x.k.no);
+    else if (rule === 'all') UI.retestNos = items.filter((x) => x.lostCount > 0).map((x) => +x.k.no);
+    else UI.retestNos = [];
+    renderRetest();
+  },
+  'retest-toggle-no': (el) => {
+    const e = retestExam(); if (!e) return;
+    const no = +el.dataset.no;
+    const set = new Set(retestSelectedNos(e));
+    if (el.checked) set.add(no); else set.delete(no);
+    UI.retestNos = Array.from(set).sort((a, b) => a - b);
+    renderRetest();
+  },
+  'retest-toggle-stu': (el) => {
+    const sid = el.dataset.sid;
+    const set = new Set(Array.isArray(UI.retestSids) ? UI.retestSids : []);
+    if (el.checked) set.add(sid); else set.delete(sid);
+    UI.retestSids = Array.from(set);
+    renderRetest();
+  },
+  'retest-stu-all': () => {
+    const e = retestExam(); if (!e) return;
+    UI.retestSids = retestStudentWrongs(e).filter((x) => x.wrongs.length > 0).map((x) => x.s.id);
+    renderRetest();
+  },
+  'retest-stu-none': () => { UI.retestSids = []; renderRetest(); },
+  'retest-create': () => { const e = retestExam(); if (e) createRetestExam(e); },
+  'retest-print-class': () => { const e = retestExam(); if (e) printRetestClassPaper(e); },
+  'retest-print-students': () => { const e = retestExam(); if (e) printRetestStudentPapers(e); },
+  'retest-export': () => { const e = retestExam(); if (e) exportRetestCSV(e); },
+  'retest-ai-copy': () => { const e = retestExam(); if (e) copyRetestAiPrompt(e); },
+  'retest-ai-run': () => { const e = retestExam(); if (e) runRetestAi(e); },
+  'retest-ai-copy-out': async () => {
+    if (!UI.retestAiText) return;
+    try { await navigator.clipboard.writeText(UI.retestAiText); toast('变式重考卷已复制'); }
+    catch (err) { toast('复制失败，请手动选中复制'); }
+  },
+  'retest-ai-print': () => {
+    const e = retestExam(); if (!e || !UI.retestAiText) return;
+    const w = window.open('', '_blank');
+    if (!w) { toast('浏览器拦截了打印窗口'); return; }
+    w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${esc(e.name)} · AI 变式重考卷</title><style>body{font-family:"PingFang SC","Microsoft YaHei",sans-serif;padding:28px;color:#171717;line-height:1.75}pre{white-space:pre-wrap;font-family:inherit;font-size:13.5px}@media print{body{padding:0}}</style></head><body><pre>${esc(UI.retestAiText)}</pre></body></html>`);
+    w.document.close();
+    setTimeout(() => { try { w.print(); } catch (err) { } }, 300);
+  },
+  'analysis-sort': (el) => { UI.analysisSort = el.dataset.key === 'no' ? 'no' : 'rate'; renderAnalysis(); },
+  'analysis-toggle': (el) => {
+    const no = +el.dataset.no;
+    const sc = document.querySelector('.main-scroll');
+    const top = sc ? sc.scrollTop : 0;
+    UI.analysisOpen = UI.analysisOpen === no ? null : no;
+    renderAnalysis();
+    const sc2 = document.querySelector('.main-scroll');
+    if (sc2) sc2.scrollTop = top;
+  },
   'exam-del': (el) => deleteExam(el.dataset.id),
   'exam-filter': (el) => { UI.examFilter = el.dataset.key == null ? 'all' : el.dataset.key; UI.examId = null; renderExamList(); },
   'exam-classes': () => openExamClasses(),
@@ -6580,14 +9182,52 @@ const ACTIONS = {
   'exam-cards': () => printExamCards(currentExam()),
   'scan-open': (el) => openScan(el.dataset.id),
   'scan-back': () => { UI.page = 'exams'; UI.examId = UI.scanExamId || UI.examId; render(); },
+  'scan-pdf-pick': () => { const f = $('#scanPdfFile'); if (f) f.click(); },
+  'scan-auto': (el) => {
+    if (el.dataset.key === 'ai') UI.scanAutoAI = !UI.scanAutoAI;
+    else UI.scanAuto = !UI.scanAuto;
+    renderScan();
+  },
   'scan-photo-pick': () => { const f = $('#scanPhotoFile'); if (f) f.click(); },
   'scan-camera': () => { const f = $('#scanCameraFile'); if (f) f.click(); },
   'scan-qr': () => openScanQR(scanExam()),
   'scan-photo-rm': (el) => { const i = +el.dataset.i; if (i >= 0) { const it = UI.scanImages[i]; if (it && it.url) { try { URL.revokeObjectURL(it.url); } catch (e) { } } UI.scanImages.splice(i, 1); } renderScan(); },
   'scan-run': () => startScan(),
   'scan-ai': (el) => gradeScanSubjective(el.dataset.sid),
+  'scan-ai-all': () => {
+    const sids = Array.from(new Set((UI.scanResults || []).filter((r) => r.sid && (r.subjective || []).length).map((r) => r.sid)));
+    const pending = sids.filter((sid) => !(UI.scanSubjective[sid] && (UI.scanSubjective[sid].items || []).length));
+    runScanSubjectiveBatch(pending.length ? pending : sids);
+  },
+  'scan-ai-retry': () => {
+    const failed = Object.keys(UI.scanSubjective || {}).filter((sid) => UI.scanSubjective[sid] && UI.scanSubjective[sid].error);
+    if (!failed.length) { toast('没有失败项需要重试'); return; }
+    runScanSubjectiveBatch(failed);
+  },
+  'scan-bind': (el) => bindScanRetake(+el.dataset.idx),
+  'scan-cluster-accept': (el) => acceptFillClusterAnswer(+el.dataset.no, +el.dataset.bi, el.dataset.ans),
+  'scan-review-toggle': () => { UI.scanReviewAll = !UI.scanReviewAll; renderScan(); },
   'scan-apply': () => applyScanResults(),
   'exam-key-scan': () => openKeyScan(),
+  'exam-key-import': () => { const f = $('#keyPaperFile'); if (f) f.click(); },
+  'exam-key-ai-fill': () => aiCompleteExamKey(),
+  'key-tpl-save': () => saveCurrentKeyAsTemplate(),
+  'key-qb-toggle': () => { const box = $('#keyQuickBox'); if (box) box.classList.toggle('hide'); },
+  'key-qb-add': (el) => keyQuickAddBlock(el.dataset.kind),
+  'key-draw-pick': (el) => {
+    const row = el.closest('.key-row');
+    const df = $('#keyDrawImgFile');
+    if (row && df) { _keyDrawPickRow = row; df.click(); }
+  },
+  'key-draw-clear': (el) => {
+    const row = el.closest('.key-row');
+    if (!row) return;
+    row.dataset.imgId = '';
+    const bar = row.querySelector('[data-key-draw-bar]');
+    if (bar) bar.innerHTML = keyDrawBarHtml('');
+    scheduleKeyPreview();
+    toast('已移除作图底图');
+  },
   'ks-mode': (el) => { UI.keyScanMode = el.dataset.mode === 'copy' ? 'copy' : 'api'; UI.keyScanParsed = null; UI.keyScanError = ''; renderKeyScan(); },
   'ks-photo-pick': () => { const f = $('#ksPhotoFile'); if (f) f.click(); },
   'ks-photo-rm': (el) => { const i = +el.dataset.i; if (i >= 0 && i < UI.keyScanImages.length) UI.keyScanImages.splice(i, 1); UI.keyScanParsed = null; UI.keyScanError = ''; renderKeyScan(); },
@@ -6606,8 +9246,9 @@ const ACTIONS = {
     const wrap = $('#keyRows'); if (!wrap) return;
     wrap.insertAdjacentHTML('beforeend', keyRowHtml({ type: 'fill', score: 2, answer: '', blanks: 1, blankAnswers: [''], blankScores: [2] }));
     renumberKeyRows();
+    scheduleKeyPreview();
   },
-  'key-del': (el) => { const row = el.closest('.key-row'); if (row) { row.remove(); renumberKeyRows(); } },
+  'key-del': (el) => { const row = el.closest('.key-row'); if (row) { row.remove(); renumberKeyRows(); scheduleKeyPreview(); } },
   'exam-paste': () => openExamPaste(),
   'exam-paste-do': () => doExamPaste(),
   'exam-export': () => exportExam(),
@@ -6724,13 +9365,32 @@ const ACTIONS = {
   'points-board': () => openPointsBoard(UI.page === 'quick' ? 'today' : 'all'),
   'points-board-scope': (el) => openPointsBoard(el.dataset.scope),
   'q-preset': (el) => { UI.qPreset = { t: el.dataset.t, d: +el.dataset.d }; renderQuick(); },
+  'q-preset-manage': () => { UI.qEditReasons = !UI.qEditReasons; renderQuick(); },
+  'q-preset-del': (el) => {
+    const t = String(el.dataset.t || '').trim();
+    const d = +el.dataset.d;
+    if (!t) return;
+    if (!Array.isArray(S.settings.customReasons)) S.settings.customReasons = [];
+    if (!Array.isArray(S.settings.hiddenReasons)) S.settings.hiddenReasons = [];
+    S.settings.customReasons = S.settings.customReasons.filter((x) => x.t !== t);
+    if (REASONS.some((x) => x.t === t) && !S.settings.hiddenReasons.includes(t)) {
+      S.settings.hiddenReasons.push(t);
+    }
+    if (UI.qPreset && UI.qPreset.t === t && +UI.qPreset.d === d) UI.qPreset = null;
+    save(); renderQuick(); toast(`已删除理由「${t}」`);
+  },
+  'q-preset-reset': () => {
+    S.settings.hiddenReasons = [];
+    UI.qEditReasons = false;
+    save(); renderQuick(); toast('已恢复默认点评理由');
+  },
   'q-preset-new': () => {
-    modal(`<div class="modal-head"><h2>自定义理由</h2><button class="x" data-close>${I.x}</button></div>
+    modal(`<div class="modal-head"><h2>添加理由</h2><button class="x" data-close>${I.x}</button></div>
       <div class="modal-body">
         <div class="field"><label>理由（最多 12 个字）</label><input class="inp" id="qNewReason" maxlength="12" placeholder="例如：小组合作"></div>
         <div class="field" style="margin-top:12px"><label>分数（支持 0.5，负数表示扣分）</label><input class="inp" id="qNewDelta" type="number" inputmode="decimal" step="0.5" min="-99" max="99" value="1"></div>
       </div>
-      <div class="modal-foot"><button class="btn btn-light" data-close>取消</button><button class="btn btn-dark" data-act="q-preset-save">使用这个理由</button></div>`);
+      <div class="modal-foot"><button class="btn btn-light" data-close>取消</button><button class="btn btn-dark" data-act="q-preset-save">保存并使用</button></div>`);
     setTimeout(() => { const el = $('#qNewReason'); if (el) el.focus(); }, 60);
   },
   'q-preset-save': () => {
@@ -6741,10 +9401,11 @@ const ACTIONS = {
     const text = reason || (delta > 0 ? '课堂表现' : '需要改进');
     if (reason) {
       const list = S.settings.customReasons || (S.settings.customReasons = []);
+      if (Array.isArray(S.settings.hiddenReasons)) S.settings.hiddenReasons = S.settings.hiddenReasons.filter((x) => x !== reason);
       const hit = list.find((x) => x.t === reason);
       if (hit) hit.d = delta;
       else list.unshift({ t: reason, d: delta });
-      if (list.length > 12) list.length = 12;
+      if (list.length > 20) list.length = 20;
     }
     UI.qPreset = { t: text, d: delta };
     save(); closeModal(); renderQuick(); toast(`已选中「${text} ${fmtPts(delta)}」`);
@@ -6820,11 +9481,12 @@ const ACTIONS = {
     if (!delta) { toast('分数不能是 0，填个正数或负数'); if (deltaEl) deltaEl.focus(); return; }
     const text = reason || (delta > 0 ? '课堂表现' : '需要改进');
     if (reason) {
-      const list = S.settings.customReasons;
+      const list = S.settings.customReasons || (S.settings.customReasons = []);
+      if (Array.isArray(S.settings.hiddenReasons)) S.settings.hiddenReasons = S.settings.hiddenReasons.filter((x) => x !== reason);
       const hit = list.find((x) => x.t === reason);
       if (hit) hit.d = delta;
       else list.unshift({ t: reason, d: delta });
-      if (list.length > 12) list.length = 12;
+      if (list.length > 20) list.length = 20;
     }
     addPoint(sid, delta, text);
     closePop();
@@ -6834,6 +9496,13 @@ const ACTIONS = {
   'seat-fill': () => fillUnseated(),
   'seat-undo': () => undoSeats(),
   'seat-print': () => printSeats(),
+  'layout-open': () => openLayoutModal(),
+  'layout-step': (el) => {
+    const key = el.dataset.key, d = +el.dataset.d || 0;
+    const spec = seatGridSpec(S.settings);
+    const cur = key === 'rowCols' ? spec.cols : spec[key];
+    updateLayoutSetting(key, cur + d);
+  },
   'student-add': () => openAdd(),
   'student-edit': (el) => openEdit(el.dataset.sid),
   'student-view': (el) => openProfile(el.dataset.sid),
@@ -7030,6 +9699,13 @@ function bindGlobalEvents() {
       renderClass(); renderRail();
       return;
     }
+    const kpEl = e.target.closest('[data-retest-kp]');
+    if (kpEl) {
+      const ex = retestExam();
+      const k = ex && (ex.key || []).find((x) => +x.no === +kpEl.dataset.retestKp);
+      if (k) { k.kp = String(kpEl.value || '').trim().slice(0, 40); ex.updatedAt = Date.now(); save(); }
+      return;
+    }
     const schEl = e.target.closest('[data-sch]');
     if (schEl) {
       const i = +schEl.dataset.sch, field = schEl.dataset.field;
@@ -7044,10 +9720,8 @@ function bindGlobalEvents() {
     if (el) {
       const key = el.dataset.chg;
       let val = el.type === 'checkbox' ? el.checked : el.value;
-      if (key === 'rows' || key === 'pairs') {
-        S.settings[key] = +val;
-        reflowSeats();
-        save(); V.init = false; render(); toast('教室布局已更新');
+      if (key === 'rows' || key === 'pairs' || key === 'groupCols' || key === 'rowCols') {
+        updateLayoutSetting(key, +val);
         return;
       }
       S.settings[key] = val;
@@ -7088,6 +9762,11 @@ function bindGlobalEvents() {
       addBoardEntry(e.target.id.replace('boardIn-', ''));
       return;
     }
+    if (UI.page === 'review' && !$('#modalRoot .modal') && !(e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))) {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { e.preventDefault(); ACTIONS['review-prev'](); return; }
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { e.preventDefault(); ACTIONS['review-next'](); return; }
+      if (e.key === ' ') { e.preventDefault(); ACTIONS['review-toggle-ans'](); return; }
+    }
     if (e.key === 'Escape') { stopPick(); closeModal(); closePop(); Cls.pick = null; if (UI.page === 'class') renderClass(); }
   });
   const ss = $('#sideSearch');
@@ -7101,6 +9780,84 @@ function bindGlobalEvents() {
   window.addEventListener('resize', () => { if (UI.page === 'class') applyView(); });
 }
 
+function updateLayoutSetting(key, rawVal) {
+  const n = Math.round(+rawVal || 0);
+  if (!S.settings) return;
+  if (key === 'rows') {
+    S.settings.rows = clamp(n || 6, 1, 12);
+  } else if (key === 'pairs') {
+    S.settings.pairs = clamp(n || 4, 1, 10);
+    S.settings.rowCols = 0;
+  } else if (key === 'groupCols') {
+    S.settings.groupCols = clamp(n || 2, 1, 6);
+    S.settings.rowCols = 0;
+  } else if (key === 'rowCols') {
+    const target = clamp(n || 8, 1, 20);
+    let g = clamp(+S.settings.groupCols || 2, 1, 6);
+    if (Math.ceil(target / g) > 10) {
+      g = clamp(Math.ceil(target / 10), 1, 6);
+      S.settings.groupCols = g;
+    }
+    const p = clamp(Math.ceil(target / g), 1, 10);
+    S.settings.pairs = p;
+    S.settings.rowCols = target === p * g ? 0 : target;
+  }
+  reflowSeats();
+  save();
+  V.init = false;
+  render();
+  if ($('#layoutModalBody')) $('#layoutModalBody').innerHTML = layoutEditorHtml();
+  toast('教室布局已更新');
+}
+function layoutPreviewHtml(spec) {
+  const maxR = Math.min(spec.rows, 6);
+  let rowsHtml = '';
+  for (let r = 0; r < maxR; r++) {
+    let groupsHtml = '';
+    let colIdx = 0;
+    for (let g = 0; g < spec.pairs && colIdx < spec.cols; g++) {
+      let seats = '';
+      for (let k = 0; k < spec.groupCols && colIdx < spec.cols; k++) {
+        seats += '<i></i>';
+        colIdx++;
+      }
+      groupsHtml += `<span class="lay-grp">${seats}</span>`;
+    }
+    rowsHtml += `<div class="lay-row">${groupsHtml}</div>`;
+  }
+  return `<div class="lay-preview">${rowsHtml}${spec.rows > maxR ? `<div class="lay-more">… 共 ${spec.rows} 排</div>` : ''}</div>`;
+}
+function layoutEditorHtml() {
+  const spec = seatGridSpec(S.settings);
+  const totalSeats = spec.rows * spec.cols;
+  const stuCount = S.students.length;
+  const lack = stuCount > totalSeats ? stuCount - totalSeats : 0;
+  const stepper = (key, label, hint, val, min, max) => `
+    <div class="field lay-field">
+      <label>${label}<span>${hint}</span></label>
+      <div class="lay-ctrl">
+        <button type="button" class="lay-btn" data-act="layout-step" data-key="${key}" data-d="-1" ${val <= min ? 'disabled' : ''}>−</button>
+        <input class="inp" type="number" min="${min}" max="${max}" data-chg="${key}" value="${val}" aria-label="${label}">
+        <button type="button" class="lay-btn" data-act="layout-step" data-key="${key}" data-d="1" ${val >= max ? 'disabled' : ''}>＋</button>
+      </div>
+    </div>`;
+  return `<div class="form-grid lay-grid">
+    ${stepper('rows', '行数（前后几排）', `1 纵列 ${spec.rows} 人`, spec.rows, 1, 12)}
+    ${stepper('pairs', '大列数（左右几组）', '过道隔开的大列', spec.pairs, 1, 10)}
+    ${stepper('groupCols', '每大列几人', spec.groupCols === 1 ? '单人单列' : spec.groupCols === 2 ? '双人同桌' : `${spec.groupCols} 人一排`, spec.groupCols, 1, 6)}
+    ${stepper('rowCols', '1 行几个人', `每排共 ${spec.cols} 座`, spec.cols, 1, 20)}
+  </div>
+  ${layoutPreviewHtml(spec)}
+  <div class="lay-summary">
+    <span>共 <b>${spec.rows}</b> 行 × 每行 <b>${spec.cols}</b> 人 = <b>${totalSeats}</b> 个座位（${spec.pairs} 大列，每列 ${spec.groupCols} 人，1 纵列 ${spec.rows} 人）</span>
+    ${lack ? `<em class="lay-warn">当前有 ${stuCount} 位学生，还差 ${lack} 个座位</em>` : `<em class="lay-ok">可容纳当前全部 ${stuCount} 位学生</em>`}
+  </div>`;
+}
+function openLayoutModal() {
+  modal(`<div class="modal-head"><h2>教室布局</h2><button class="x" data-close>${I.x}</button></div>
+    <div class="modal-body" id="layoutModalBody">${layoutEditorHtml()}</div>
+    <div class="modal-foot"><span class="muted" style="font-size:12px">调整后会即时生效并保存</span><span class="grow"></span><button class="btn btn-dark" data-close>完成</button></div>`);
+}
 function reflowSeats() {
   const L = layout();
   const old = Object.entries(S.seats).sort((a, b) => {
@@ -7110,7 +9867,7 @@ function reflowSeats() {
   S.seats = {};
   let i = 0;
   for (let r = 0; r < L.rows && i < old.length; r++) {
-    for (let c = 0; c < L.pairs * 2 && i < old.length; c++) {
+    for (let c = 0; c < L.cols && i < old.length; c++) {
       S.seats[r + '-' + c] = old[i++];
     }
   }
@@ -7182,7 +9939,7 @@ function boot() {
     }, 500);
     setTimeout(() => { if (PENDING_SCAN) tryOpenPendingScan(); }, 300);
   }
-  if (serverAPI()) refreshAIStatus();
+  if (serverAPI()) setTimeout(() => { if (!AI_CFG.checked && !AI_CFG.loading) refreshAIStatus(); }, 1200);
   window.addEventListener('resize', () => { if (UI.page === 'class') { fitView(); } });
 }
 
